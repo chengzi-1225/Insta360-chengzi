@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Insta360 项目 ID 一键复制
 // @namespace    local.insta360.project-ids
-// @version      2.0.3
+// @version      2.0.4
 // @description  统计数据统一入口：项目ID、进度周报、历史通过率和按标注员合并评论。
 // @match        https://label.insta360.com/*
 // @homepageURL  https://github.com/chengzi-1225/Insta360-chengzi
@@ -17,7 +17,7 @@
 (function () {
 'use strict';
 if (window.top !== window.self || document.documentElement.hasAttribute('data-i360-stats-loaded')) return;
-document.documentElement.setAttribute('data-i360-stats-loaded', '2.0.3');
+document.documentElement.setAttribute('data-i360-stats-loaded', '2.0.4');
 const Core = (() => {
 const DEFAULT_ORIGIN = 'https://label.insta360.com';
 const FIELD_NAMES = ['url', 'reviewer', 'annotator', 'result', 'reason', 'comment', 'ratio', 'image', 'attachment'];
@@ -657,6 +657,48 @@ async function collectProjectHistory(projectIds, { requestJSON, origin = HISTORY
   return { projects, projectRows: projects.map(projectId => projectMap.get(projectId) || { project_id: projectId, project_name: '' }), rows: selected, allRows: raw, failures, ...aggregate, complete: failures.length === 0 };
 }
 
+
+const contextText = value => typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+const contextId = value => /^[1-9]\d*$/.test(String(value ?? '')) ? String(value) : '';
+function contextAbort(signal) { if (signal?.aborted) throw new DOMException('已停止读取', 'AbortError'); }
+
+// Read only project/workspace metadata; never scan task details for names.
+async function loadProjectContexts(projectIds, { requestJSON, origin = 'https://label.insta360.com', signal, projectRows = [] } = {}) {
+  if (!Array.isArray(projectIds) || !projectIds.length || projectIds.some(id => !contextId(id))) throw new Error('项目 ID 必须是正整数数组且不能为空');
+  if (typeof requestJSON !== 'function') throw new TypeError('requestJSON 必须是函数');
+  const ids = [...new Set(projectIds.map(String))];
+  const contexts = new Map(ids.map(id => {
+    const row = projectRows.find(p => String(p.project_id) === id) || {};
+    return [id, {project_id: id, project_name: contextText(row.project_name), workspace_name: contextText(row.workspace_name), workspace_id: contextId(row.workspace_id)}];
+  }));
+  contextAbort(signal);
+  for (let start = 0; start < ids.length; start += 100) {
+    const batch = ids.slice(start, start + 100), url = new URL('/api/projects/', origin);
+    url.searchParams.set('ids', batch.join(',')); url.searchParams.set('include', 'id,title,workspace,workspace_name'); url.searchParams.set('page_size', '100');
+    let rows;
+    try { rows = await fetchHistoryPaged(url.href, { requestJSON, origin, signal, kind: '项目名称' }); }
+    catch (error) { contextAbort(signal); if (error.name === 'AbortError') throw error; rows = error.partialRows || []; }
+    contextAbort(signal);
+    for (const row of rows) {
+      const id = contextId(row?.id); if (!batch.includes(id)) continue;
+      const existing = contexts.get(id), workspace = row.workspace && typeof row.workspace === 'object' ? row.workspace : {};
+      contexts.set(id, {...existing, project_name: contextText(row.title) || existing.project_name,
+        workspace_name: contextText(row.workspace_name) || contextText(workspace.title) || contextText(workspace.name) || existing.workspace_name,
+        workspace_id: contextId(workspace.id ?? row.workspace_id ?? row.workspace) || existing.workspace_id});
+    }
+  }
+  if ([...contexts.values()].some(row => !row.workspace_name && row.workspace_id)) {
+    let workspaces;
+    try { workspaces = await fetchHistoryPaged(new URL('/api/workspaces', origin).href, {requestJSON, origin, signal, kind: '工作区名称'}); }
+    catch (error) { contextAbort(signal); if (error.name === 'AbortError') throw error; workspaces = error.partialRows || []; }
+    contextAbort(signal);
+    const names = new Map(workspaces.map(row => [contextId(row?.id), contextText(row?.title) || contextText(row?.name)]));
+    for (const row of contexts.values()) if (!row.workspace_name) row.workspace_name = names.get(row.workspace_id) || '';
+  }
+  contextAbort(signal);
+  return [...contexts.values()].map(row => ({...row, project_name: row.project_name || `项目 ${row.project_id}`, workspace_name: row.workspace_name || row.project_name || `项目 ${row.project_id}`}));
+}
+
 function statsId(value) {
   const raw = String(value ?? '');
   return /^[1-9]\d*$/.test(raw) ? raw : '';
@@ -675,6 +717,9 @@ function statsName(row) {
   const raw = String(row.name || `${row.first_name || ''} ${row.last_name || ''}`).replace(/\s+/g, ' ').trim();
   return (/[\u3400-\u9fff]/.test(raw) ? raw.replace(/\s/g, '') : raw) || `用户ID ${row.id}`;
 }
+function statsProduction(value) { return statsCount(value) ? value : null; }
+function statsAddCount(a, b) { return a === null || b === null || !Number.isSafeInteger(a + b) ? null : a + b; }
+function statsLabels(rows, key) { return [...new Set(rows.map(row => row[key]).filter(Boolean))].join('\n'); }
 function statsFinish(row) { return { ...row, pass_rate: row.total_count ? row.pass_count / row.total_count : null }; }
 
 // Same endpoint, role, project and time filters used by the platform's native
@@ -735,31 +780,37 @@ async function collectProjectStatistics(projectIds, { requestJSON, origin = 'htt
   }
   statsAbort(signal);
   const people = new Map();
-  const projects = new Map(ids.map(project_id => [project_id, { project_id, project_name: projectRows.find(row => String(row.project_id) === project_id)?.project_name || '', pass_count: 0, reject_count: 0, total_count: 0 }]));
+  const projects = new Map(ids.map(project_id => [project_id, { project_id, project_name: projectRows.find(row => String(row.project_id) === project_id)?.project_name || '', workspace_name: projectRows.find(row => String(row.project_id) === project_id)?.workspace_name || '', pass_count: 0, reject_count: 0, total_count: 0, annotation_count: 0, region_count: 0 }]));
   const rows = [];
   for (const row of raw) {
     const projectId = String(row.project_id), userId = String(row.id), stat = row.stats;
     if (!stat || !statsCount(stat.review_passed) || !statsCount(stat.review_rejected_total) || !Number.isSafeInteger(stat.review_passed + stat.review_rejected_total)) {
       issues.push({ message: `项目 ${projectId} / ${statsName(row)}：通过或驳回数量缺失或无效，该行未计入。` }); continue;
     }
+    const annotationCount = statsProduction(stat.submit_total), regionCount = statsProduction(stat.label__region ?? stat.total_regions);
+    const productionNote = [annotationCount === null ? '标注数量缺失或无效' : '', regionCount === null ? 'Regions数量缺失或无效' : ''].filter(Boolean).join('；');
     const pass = stat.review_passed, reject = stat.review_rejected_total, total = pass + reject;
     const mismatch = stat.reviewed_total != null && (!statsCount(stat.reviewed_total) || stat.reviewed_total !== total);
-    const note = mismatch ? `平台被审核总量 ${stat.reviewed_total} 与通过+驳回 ${total} 不一致；通过率仍使用通过÷（通过+驳回）。` : '';
+    const note = [mismatch ? `平台被审核总量 ${stat.reviewed_total} 与通过+驳回 ${total} 不一致；通过率仍使用通过÷（通过+驳回）。` : '', productionNote].filter(Boolean).join('；');
     if (note) issues.push({ message: `项目 ${projectId} / ${statsName(row)}：${note}` });
-    rows.push({ project_id: projectId, project_name: String(row.project_title || projects.get(projectId).project_name), annotator_id: userId, annotator: statsName(row), pass_count: pass, reject_count: reject, total_count: total, pass_rate: total ? pass / total : null, source_reviewed_total: stat.reviewed_total ?? null, note });
-    if (!people.has(userId)) people.set(userId, { annotator_id: userId, annotator: statsName(row), pass_count: 0, reject_count: 0, total_count: 0 });
+    const projectName = String(row.project_title || projects.get(projectId).project_name || `项目 ${projectId}`);
+    const workspaceName = String(row.workspace_name || projects.get(projectId).workspace_name || projectName);
+    rows.push({ workspace_name: workspaceName, annotation_count: annotationCount, region_count: regionCount, project_id: projectId, project_name: projectName, annotator_id: userId, annotator: statsName(row), pass_count: pass, reject_count: reject, total_count: total, pass_rate: total ? pass / total : null, source_reviewed_total: stat.reviewed_total ?? null, note });
+    if (!people.has(userId)) people.set(userId, { annotator_id: userId, annotator: statsName(row), pass_count: 0, reject_count: 0, total_count: 0, annotation_count: 0, region_count: 0 });
     const project = projects.get(projectId);
-    if (row.project_title) project.project_name = String(row.project_title);
+    project.project_name = projectName; project.workspace_name = workspaceName;
     for (const target of [people.get(userId), project]) {
       target.pass_count += pass; target.reject_count += reject; target.total_count += total;
+      target.annotation_count = statsAddCount(target.annotation_count, annotationCount); target.region_count = statsAddCount(target.region_count, regionCount);
     }
   }
-  const peopleRows = [...people.values()].map(statsFinish).sort((a, b) => a.annotator.localeCompare(b.annotator, 'zh-CN') || a.annotator_id.localeCompare(b.annotator_id, 'en', { numeric: true }));
+  const peopleRows = [...people.values()].map(person => ({...statsFinish(person), workspace_name: statsLabels(rows.filter(row => row.annotator_id === person.annotator_id), 'workspace_name'), project_name: statsLabels(rows.filter(row => row.annotator_id === person.annotator_id), 'project_name')})).sort((a, b) => a.annotator.localeCompare(b.annotator, 'zh-CN') || a.annotator_id.localeCompare(b.annotator_id, 'en', { numeric: true }));
   const names = new Map();
   for (const person of peopleRows) names.set(person.annotator, (names.get(person.annotator) || 0) + 1);
   for (const person of peopleRows) if (names.get(person.annotator) > 1) person.annotator += `（ID ${person.annotator_id}）`;
-  const totals = statsFinish(peopleRows.reduce((sum, row) => ({ pass_count: sum.pass_count + row.pass_count, reject_count: sum.reject_count + row.reject_count, total_count: sum.total_count + row.total_count }), { pass_count: 0, reject_count: 0, total_count: 0 }));
-  return { source: 'data-statistics', projectIds: ids, projectRows: [...projects.values()].map(({ project_id, project_name }) => ({ project_id, project_name })), projects: [...projects.values()].map(statsFinish), people: peopleRows, totals, rows, allRows: raw, failures, issues, complete: failures.length === 0 && issues.length === 0 };
+  const totals = statsFinish(peopleRows.reduce((sum, row) => ({ pass_count: sum.pass_count + row.pass_count, reject_count: sum.reject_count + row.reject_count, total_count: sum.total_count + row.total_count, annotation_count: statsAddCount(sum.annotation_count, row.annotation_count), region_count: statsAddCount(sum.region_count, row.region_count) }), { pass_count: 0, reject_count: 0, total_count: 0, annotation_count: 0, region_count: 0 }));
+  for (const project of projects.values()) { project.project_name ||= `项目 ${project.project_id}`; project.workspace_name ||= project.project_name; }
+  return { source: 'data-statistics', projectIds: ids, projectRows: [...projects.values()].map(({ project_id, project_name, workspace_name }) => ({ project_id, project_name, workspace_name })), projects: [...projects.values()].map(statsFinish), people: peopleRows, totals, rows, allRows: raw, failures, issues, complete: failures.length === 0 && issues.length === 0 };
 }
 
 /**
@@ -967,7 +1018,7 @@ function workbookBytes(sheets) {
   return bytes;
 }
 
-return {taskIdentity, parseTable, calculate, toCSV, fetchTaskJSON, parseProjectIds, extractCurrentProjectCards, classifyHistoryStatus, filterHistoryRows, aggregateHistory, fetchHistoryPaged, collectProjectHistory, collectProjectStatistics, workbookBytes};
+return {taskIdentity, parseTable, calculate, toCSV, fetchTaskJSON, parseProjectIds, extractCurrentProjectCards, classifyHistoryStatus, filterHistoryRows, aggregateHistory, fetchHistoryPaged, collectProjectHistory, loadProjectContexts, collectProjectStatistics, workbookBytes};
 })();
 const Comments = (() => {
 const COMMENT_DEFAULT_ORIGIN = 'https://label.insta360.com';
@@ -1382,11 +1433,16 @@ async function collectCommentProjects(projectIds, { origin = COMMENT_DEFAULT_ORI
   return { projects, summaries, comments, failures, warnings, complete, selection: onlyCommented ? 'comment_count>0' : 'all-tasks' };
 }
 
-const COMMENT_GROUP_HEADERS = ['项目ID', '项目名称', '标注员', '涉及任务数', '已读评论数', '内容分段', '合并评论', '任务链接', '读取状态', '标注员ID'];
-const COMMENT_DETAIL_HEADERS = ['项目ID', '任务ID', '文件名称', '任务页面链接', '标注员', '审核员', '评论ID', '评论文字', '评论人', '评论时间', '修改时间', '是否已解决', '标注ID', '评论图片', '标注员ID'];
-const COMMENT_TASK_HEADERS = ['项目ID', '任务ID', '文件名称', '任务页面链接', '标注员', '审核员', '最新审核评论', '任务状态', '最新评论文字', '全部评论文字', '评论条数', '评论读取状态', '详情读取状态', '标注员ID'];
+const COMMENT_GROUP_HEADERS = ['项目ID', '项目名称', '标注员', '涉及任务数', '已读评论数', '内容分段', '合并评论', '任务链接', '读取状态', '标注员ID', '工作区名称'];
+const COMMENT_DETAIL_HEADERS = ['项目ID', '任务ID', '文件名称', '任务页面链接', '标注员', '审核员', '评论ID', '评论文字', '评论人', '评论时间', '修改时间', '是否已解决', '标注ID', '评论图片', '标注员ID', '工作区名称', '项目名称'];
+const COMMENT_TASK_HEADERS = ['项目ID', '任务ID', '文件名称', '任务页面链接', '标注员', '审核员', '最新审核评论', '任务状态', '最新评论文字', '全部评论文字', '评论条数', '评论读取状态', '详情读取状态', '标注员ID', '工作区名称', '项目名称'];
 
 function groupText(value) { return String(value ?? ''); }
+function groupProjectContext(projectRows, id) {
+  const row = projectRows.find(row => groupText(row.project_id) === groupText(id)) || {};
+  const name = groupText(row.project_name).trim() || `项目 ${id}`;
+  return { project_name: name, workspace_name: groupText(row.workspace_name).trim() || name };
+}
 function groupName(row) { return groupText(row.标注员).replace(/\s+/g, ' ').trim(); }
 function groupAccountId(row) {
   const value = groupText(row.标注员ID || (/^[1-9]\d*$/.test(groupName(row)) ? groupName(row) : ''));
@@ -1421,7 +1477,6 @@ function commentBlock(row) {
 }
 
 function groupProjectComments(output, projectRows = []) {
-  const names = new Map(projectRows.map(row => [groupText(row.project_id), groupText(row.project_name)]));
   const groups = new Map();
   const aliases = new Map();
   for (const row of [...output.summaries, ...output.comments]) {
@@ -1436,7 +1491,7 @@ function groupProjectComments(output, projectRows = []) {
     const person = groupPerson(row, aliases);
     const key = JSON.stringify([groupText(row.项目ID), person.key]);
     if (!groups.has(key)) {
-      groups.set(key, { project_id: groupText(row.项目ID), project_name: names.get(groupText(row.项目ID)) || '', annotator: person.name, annotator_id: person.id, tasks: new Set(), urls: new Set(), comments: [], incomplete: person.unknown });
+      groups.set(key, { project_id: groupText(row.项目ID), ...groupProjectContext(projectRows, row.项目ID), annotator: person.name, annotator_id: person.id, tasks: new Set(), urls: new Set(), comments: [], incomplete: person.unknown });
     }
     const group = groups.get(key);
     if (/^用户ID \d+$/.test(group.annotator) && !/^用户ID \d+$/.test(person.name)) group.annotator = person.name;
@@ -1455,7 +1510,7 @@ function groupProjectComments(output, projectRows = []) {
   }
   const projectOrder = new Map(output.projects.map((value, index) => [groupText(value), index]));
   return [...groups.values()].map(group => ({
-    project_id: group.project_id, project_name: group.project_name, annotator_id: group.annotator_id,
+    project_id: group.project_id, project_name: group.project_name, workspace_name: group.workspace_name, annotator_id: group.annotator_id,
     annotator: displayCounts.get(JSON.stringify([group.project_id, group.annotator])) > 1 && group.annotator_id ? `${group.annotator}（ID ${group.annotator_id}）` : group.annotator,
     task_count: group.tasks.size, comment_count: group.comments.length,
     merged_comments: [...group.comments].sort(compareComments).map(commentBlock).join('\n\n'),
@@ -1483,7 +1538,7 @@ function commentGroupTable(groups) {
     const total = Math.max(content.length, urls.length);
     for (let index = 0; index < total; index++) rows.push([
       group.project_id, group.project_name, group.annotator, index ? null : group.task_count, index ? null : group.comment_count,
-      `${index + 1}/${total}`, content[index] || '', urls[index] || '', group.status, group.annotator_id || '',
+      `${index + 1}/${total}`, content[index] || '', urls[index] || '', group.status, group.annotator_id || '', group.workspace_name || group.project_name || `项目 ${group.project_id}`,
     ]);
   }
   return { headers: COMMENT_GROUP_HEADERS.slice(), rows };
@@ -1502,11 +1557,13 @@ function commentProjectSheets(output, projectRows = []) {
   const sheets = [];
   for (const project of output.projects) {
     const id = groupText(project);
-    sheets.push({ name: `项目${id}_标注员汇总`, ...commentGroupTable(groups.filter(row => row.project_id === id)), widths: [12, 26, 20, 14, 14, 12, 90, 65, 30, 14] });
+    const context = groupProjectContext(projectRows, id);
+    const withContext = row => ({...row, 项目名称: context.project_name, 工作区名称: context.workspace_name});
+    sheets.push({ name: `项目${id}_标注员汇总`, ...commentGroupTable(groups.filter(row => row.project_id === id)), widths: [12, 26, 20, 14, 14, 12, 90, 65, 30, 14, 28] });
     const comments = output.comments.filter(row => groupText(row.项目ID) === id).sort((a, b) => groupPerson(a).name.localeCompare(groupPerson(b).name, 'zh-CN') || compareComments(a, b));
-    sheets.push({ name: `项目${id}_评论明细`, headers: COMMENT_DETAIL_HEADERS.slice(), rows: detailRows(comments, COMMENT_DETAIL_HEADERS), widths: [12, 14, 28, 62, 18, 18, 14, 70, 18, 26, 26, 12, 14, 65, 14] });
+    sheets.push({ name: `项目${id}_评论明细`, headers: COMMENT_DETAIL_HEADERS.slice(), rows: detailRows(comments.map(withContext), COMMENT_DETAIL_HEADERS), widths: [12, 14, 28, 62, 18, 18, 14, 70, 18, 26, 26, 12, 14, 65, 14, 28, 28] });
   }
-  sheets.push({ name: '任务汇总', headers: COMMENT_TASK_HEADERS.slice(), rows: detailRows(output.summaries, COMMENT_TASK_HEADERS) });
+  sheets.push({ name: '任务汇总', headers: COMMENT_TASK_HEADERS.slice(), rows: detailRows(output.summaries.map(row => {const context = groupProjectContext(projectRows, row.项目ID); return {...row, 项目名称: context.project_name, 工作区名称: context.workspace_name};}), COMMENT_TASK_HEADERS) });
   const notes = [
     ['导出口径', '', '各项目分别建表，优先按标注员账号ID合并；无ID时按姓名匹配，重名无法确认及未知标注员按任务分开保留。评论为全部时间，不使用历史审核日期筛选。'],
     ...(output.selection === 'comment_count>0' ? [['任务筛选', '', '仅查询评论数大于0的任务并读取其全部时间评论；任务汇总不含零评论任务，已解决评论仍保留。']] : []),
@@ -1515,7 +1572,7 @@ function commentProjectSheets(output, projectRows = []) {
     ...output.warnings.map(row => ['', '', typeof row === 'string' ? row : row.message || row.说明 || '用户姓名读取不完整']),
     ...groups.filter(row => row.status !== '已读取').map(row => [row.project_id, '', `${row.annotator}：${row.status}`]),
   ];
-  sheets.push({ name: '读取状态', headers: ['项目ID', '任务ID', '说明'], rows: detailRows(notes.map(row => ({ 项目ID: row[0], 任务ID: row[1], 说明: row[2] })), ['项目ID', '任务ID', '说明']), widths: [16, 16, 90] });
+  sheets.push({ name: '读取状态', headers: ['项目ID', '任务ID', '说明', '工作区名称', '项目名称'], rows: detailRows(notes.map(row => { const context = row[0] && /^[1-9]\d*$/.test(String(row[0])) ? groupProjectContext(projectRows, row[0]) : {}; return {项目ID: row[0], 任务ID: row[1], 说明: row[2], 工作区名称: context.workspace_name || '', 项目名称: context.project_name || ''}; }), ['项目ID', '任务ID', '说明', '工作区名称', '项目名称']), widths: [16, 16, 90, 28, 28] });
   return sheets;
 }
 
@@ -1571,16 +1628,16 @@ function mountReviewTools(container, callbacks = {}) {
         <section id="results" hidden>
           <div id="metrics"></div><div id="warning" class="warning" hidden></div>
           <div class="resultbar"><strong>2. 标注员汇总</strong><button id="copy" type="button">复制汇总表</button><button id="csv" type="button">导出汇总 CSV</button><button id="excel" class="primary" type="button">导出完整 Excel</button></div>
-          <div class="tablewrap"><table><thead><tr><th>标注员</th><th>通过次数</th><th>驳回次数</th><th>审核次数</th><th>通过率</th><th>状态</th></tr></thead><tbody id="body"></tbody></table></div>
+          <div class="tablewrap"><table><thead><tr><th>标注员</th><th>通过次数</th><th>驳回次数</th><th>审核次数</th><th>通过率</th><th>状态</th><th>标注数量</th><th>Regions数量</th><th>工作区名称</th><th>项目名称</th></tr></thead><tbody id="body"></tbody></table></div>
           <details id="notes"><summary>历史记录与待核对说明</summary><div class="detailsbody" id="details"></div></details>
         </section>
         <section id="commentResults" hidden>
           <div class="resultbar"><strong>评论 · 按项目与标注员汇总</strong><button id="commentCsv" type="button">导出合并评论 CSV</button><button id="commentExcel" class="primary" type="button">导出评论 Excel</button></div>
           <p id="commentSummary" class="hint"></p><div id="commentWarning" class="warning" hidden></div>
-          <div class="tablewrap"><table><thead><tr><th>项目</th><th>标注员</th><th>涉及任务数</th><th>已读评论数</th><th>状态</th></tr></thead><tbody id="commentBody"></tbody></table></div>
+          <div class="tablewrap"><table><thead><tr><th>项目</th><th>标注员</th><th>涉及任务数</th><th>已读评论数</th><th>状态</th><th>工作区名称</th></tr></thead><tbody id="commentBody"></tbody></table></div>
           <details><summary>评论读取说明</summary><div id="commentDetails" class="detailsbody"></div></details>
         </section>
-        <div id="rules"><p>通过率 = 数据统计的标注通过总量 ÷（标注通过总量 + 标注被驳回总量）。不额外计入申诉通过量。</p><p>直接按所选项目和日期查询平台“数据统计”的标注信息，包含首尾日期；不再逐条读取任务历史。平台被审核总量与通过+驳回不一致时，保留原值并标记待核对。</p><p>评论 Excel 每个项目各有标注员汇总、逐条评论明细，另附有评论的任务汇总和读取状态；已解决及图片评论也保留。优先按标注员账号 ID 合并，归属不明的按任务分开标记待核对。</p><p>两项读取均完成后，“导出完整 Excel”同时包含通过率和评论。长评论分行保留。</p></div>
+        <div id="rules"><p>通过率 = 数据统计的标注通过总量 ÷（标注通过总量 + 标注被驳回总量）。不额外计入申诉通过量。</p><p>直接按所选项目和日期查询平台“数据统计”的标注信息，包含首尾日期；不再逐条读取任务历史。平台被审核总量与通过+驳回不一致时，保留原值并标记待核对。</p><p>标注数量使用平台标注提交总数（不含返修和返工），Regions数量按相同项目、日期读取；缺失值显示待核对。工作区名称缺失时用项目名称。</p><p>评论 Excel 每个项目各有标注员汇总、逐条评论明细，另附有评论的任务汇总和读取状态；已解决及图片评论也保留。优先按标注员账号 ID 合并，归属不明的按任务分开标记待核对。</p><p>两项读取均完成后，“导出完整 Excel”同时包含通过率和评论。长评论分行保留。</p></div>
       </main>
     </section></div>`;
   root.append(layout);
@@ -1588,7 +1645,7 @@ function mountReviewTools(container, callbacks = {}) {
   $('launcher').hidden = true; $('backdrop').hidden = false; $('panel').removeAttribute('role'); $('panel').removeAttribute('aria-modal');
   css.textContent += `:host{display:block;min-width:0}#launcher,#panel>header{display:none}#backdrop{position:static;display:block;background:transparent;padding:0}#panel{width:100%;height:auto;overflow:visible;background:transparent;border-radius:0;box-shadow:none}main{padding:0;overflow:visible}#metrics{grid-template-columns:repeat(3,minmax(0,1fr))}.metric strong{font-size:21px}.tablewrap{max-height:410px}#readControls{margin:0}#cancel:disabled{display:none}#rules{margin-top:16px}#rules p{margin:5px 0}:host([data-view="comments"]) #historyControls,:host([data-view="comments"]) #results,:host([data-view="history"]) #commentControls,:host([data-view="history"]) #commentHint,:host([data-view="history"]) #commentResults{display:none!important}@media(max-width:650px){.date{width:auto}.toolbar{gap:7px}#metrics{grid-template-columns:repeat(2,1fr)}}`;
   host.dataset.view = 'history';
-  let result = null, commentResult = null, commentGroups = [], controller = null, working = false, externalBusy = false, scopeRevision = 0, scopeKey = '', copyTimer = 0, projectRows = [];
+  let result = null, commentResult = null, commentGroups = [], controller = null, working = false, externalBusy = false, scopeRevision = 0, scopeKey = '', copyTimer = 0, projectRows = [], contextCache = null;
   const setStatus = message => { $('status').textContent = message; callbacks.onStatus?.(message); };
   const percent = value => typeof value === 'number' ? `${(value * 100).toFixed(2)}%` : '—';
   const cellValue = value => value === null || value === undefined ? '待核对' : String(value);
@@ -1603,6 +1660,15 @@ function mountReviewTools(container, callbacks = {}) {
       if (type && !/\bjson\b/i.test(type)) throw new Error('接口返回的不是 JSON，请确认登录状态');
       return response.json();
     });
+  }
+  async function ensureProjectContexts(ids, signal) {
+    const key = JSON.stringify(ids);
+    if (!contextCache || contextCache.key !== key) {
+      const rows = await Core.loadProjectContexts(ids, {requestJSON, origin: location.origin, signal, projectRows});
+      if (signal.aborted) throw new DOMException('已停止读取', 'AbortError');
+      contextCache = {key, rows};
+    }
+    return contextCache.rows;
   }
   function selectedIds() { return [...$('projects').querySelectorAll('input[type="checkbox"]:checked')].map(input => input.value); }
   function updateSelection() {
@@ -1628,7 +1694,7 @@ function mountReviewTools(container, callbacks = {}) {
   });
   function invalidateHistory() { result = null; $('results').hidden = true; callbacks.onChange?.(); }
   function invalidateComments() { commentResult = null; commentGroups = []; $('commentResults').hidden = true; callbacks.onChange?.(); }
-  function invalidate() { invalidateHistory(); invalidateComments(); if (!working) setStatus('项目已更新，请重新读取。'); }
+  function invalidate() { contextCache = null; invalidateHistory(); invalidateComments(); if (!working) setStatus('项目已更新，请重新读取。'); }
   $('projectIds').addEventListener('input', () => { invalidate(); projectRows = []; renderProjects(); });
   for (const id of ['startDate', 'endDate']) $(id).addEventListener('change', () => { invalidateHistory(); if (!working) setStatus('历史日期已更新，请重新统计通过率；已读取评论仍为全部时间。'); });
   function busy(value) {
@@ -1672,7 +1738,8 @@ function mountReviewTools(container, callbacks = {}) {
     invalidateHistory(); controller = new AbortController(); const signal = controller.signal, revision = scopeRevision; busy(true); $('progress').hidden = false; $('progress').removeAttribute('value');
     setStatus(`正在按项目和日期查询 ${ids.length} 个项目的数据统计…`);
     try {
-      result = await Core.collectProjectStatistics(ids, { requestJSON, origin: location.origin, signal, projectRows, start: $('startDate').value, end: $('endDate').value, onProgress: info => setStatus(`正在读取数据统计：${info.done} / ${info.total} 条人员项目汇总…`) });
+      const contexts = await ensureProjectContexts(ids, signal);
+      result = await Core.collectProjectStatistics(ids, { requestJSON, origin: location.origin, signal, projectRows: contexts, start: $('startDate').value, end: $('endDate').value, onProgress: info => setStatus(`正在读取数据统计：${info.done} / ${info.total} 条人员项目汇总…`) });
       if (signal.aborted || revision !== scopeRevision) throw new Error('项目选择已更新');
       render(); setStatus(result.complete ? `统计完成：${result.rows.length} 条人员项目汇总，共 ${result.totals.total_count} 次通过与驳回。` : `读取结束：有 ${result.failures.length + result.issues.length} 条待核对说明。`);
     } catch (error) { invalidateHistory(); setStatus(signal.aborted ? '已停止，本次没有生成统计结果。' : `统计失败：${error.message}`); }
@@ -1685,13 +1752,14 @@ function mountReviewTools(container, callbacks = {}) {
     invalidateComments(); controller = new AbortController(); const signal = controller.signal, revision = scopeRevision; busy(true); $('progress').removeAttribute('value');
     setStatus(`正在读取 ${ids.length} 个项目的全部评论…`);
     try {
+      const contexts = await ensureProjectContexts(ids, signal);
       commentResult = await Comments.collectCommentProjects(ids, { requestJSON, origin: location.origin, signal, onlyCommented: true, onProgress: info => {
         setStatus(info.message);
         if (info.phase === 'task' && info.total) { $('progress').max = info.total; $('progress').value = info.done; }
         else if (info.phase !== 'complete') $('progress').removeAttribute('value');
       } });
       if (signal.aborted || revision !== scopeRevision) throw new Error('项目选择已更新');
-      commentGroups = Comments.groupProjectComments(commentResult, projectRows);
+      commentGroups = Comments.groupProjectComments(commentResult, contexts);
       renderComments();
       setStatus(`${commentResult.complete ? '评论读取完成' : '评论读取结束（部分待核对）'}：${commentResult.projects.length} 个项目，${commentResult.comments.length} 条评论，${commentGroups.length} 组标注员。`);
     } catch (error) {
@@ -1704,7 +1772,7 @@ function mountReviewTools(container, callbacks = {}) {
     $('commentSummary').textContent = `${commentResult.projects.length} 个项目 · ${commentResult.summaries.length} 个有评论的任务 · ${commentGroups.length} 组标注员 · ${commentResult.comments.length} 条评论（全部时间）。${commentGroups.length > 200 ? '页面显示前 200 组，导出包含全部。' : ''}`;
     for (const person of commentGroups.slice(0, 200)) {
       const tr = document.createElement('tr');
-      for (const value of [`${person.project_name || '项目'}（${person.project_id}）`, person.annotator, person.task_count, person.comment_count, person.status]) {
+      for (const value of [`${person.project_name || '项目'}（${person.project_id}）`, person.annotator, person.task_count, person.comment_count, person.status, person.workspace_name]) {
         const td = document.createElement('td'); td.textContent = String(value); tr.append(td);
       }
       $('commentBody').append(tr);
@@ -1720,15 +1788,15 @@ function mountReviewTools(container, callbacks = {}) {
   }
   function render() {
     $('results').hidden = false; $('metrics').replaceChildren(); $('body').replaceChildren();
-    const metrics = [['选中项目', result.projects.length], ['历史通过', result.totals.pass_count], ['历史驳回', result.totals.reject_count], ['审核次数', result.totals.total_count], ['整体通过率', percent(result.totals.pass_rate)]];
+    const metrics = [['选中项目', result.projects.length], ['历史通过', result.totals.pass_count], ['历史驳回', result.totals.reject_count], ['审核次数', result.totals.total_count], ['整体通过率', percent(result.totals.pass_rate)], ['标注数量', cellValue(result.totals.annotation_count)], ['Regions数量', cellValue(result.totals.region_count)]];
     for (const [name, value] of metrics) { const box = document.createElement('div'); box.className = 'metric'; const label = document.createElement('span'), strong = document.createElement('strong'); label.textContent = name; strong.textContent = value; box.append(label, strong); $('metrics').append(box); }
-    for (const person of result.people) { const tr = document.createElement('tr'); for (const value of [person.annotator, person.pass_count, person.reject_count, person.total_count, percent(person.pass_rate), result.complete ? '已核对' : '待核对']) { const td = document.createElement('td'); td.textContent = cellValue(value); tr.append(td); } $('body').append(tr); }
+    for (const person of result.people) { const tr = document.createElement('tr'); for (const value of [person.annotator, person.pass_count, person.reject_count, person.total_count, percent(person.pass_rate), result.complete ? '已核对' : '待核对', person.annotation_count, person.region_count, person.workspace_name, person.project_name]) { const td = document.createElement('td'); td.textContent = cellValue(value); tr.append(td); } $('body').append(tr); }
     $('warning').hidden = result.complete; $('warning').textContent = '数据统计读取不完整或平台计数存在差异；当前结果仅含已读有效汇总，说明见下方和 Excel。';
     const lines = [...result.failures.map(item => `[读取失败] 项目 ${item.project_id}${item.task_id ? ` / 任务 ${item.task_id}` : ''}：${item.message}`), ...result.issues.map(item => `[待核对] ${item.message || item}`)];
     $('details').textContent = lines.join('\n') || '已按项目和日期读取平台数据统计全部汇总；没有逐条读取任务历史。无审核记录的通过率显示为“—”。'; $('notes').open = !result.complete || !!lines.length;
   }
-  const summaryHeaders = ['标注员', '通过次数', '驳回次数', '审核次数', '通过率', '统计状态'];
-  const summaryRows = formatted => result.people.map(person => [person.annotator, person.pass_count, person.reject_count, person.total_count, formatted ? percent(person.pass_rate) : person.pass_rate, result.complete ? '已核对' : '待核对']);
+  const summaryHeaders = ['标注员', '通过次数', '驳回次数', '审核次数', '通过率', '统计状态', '标注数量', 'Regions数量', '工作区名称', '项目名称'];
+  const summaryRows = formatted => result.people.map(person => [person.annotator, person.pass_count, person.reject_count, person.total_count, formatted ? percent(person.pass_rate) : person.pass_rate, result.complete ? '已核对' : '待核对', person.annotation_count, person.region_count, person.workspace_name, person.project_name]);
   function save(bytes, name, type) { const url = URL.createObjectURL(new Blob([bytes], { type })); const anchor = document.createElement('a'); anchor.href = url; anchor.download = name; root.append(anchor); anchor.click(); anchor.remove(); setTimeout(() => URL.revokeObjectURL(url), 30000); }
   const dateStamp = () => new Date().toISOString().replace(/[-:]/g, '').slice(0, 15).replace('T', '_');
   $('copy').addEventListener('click', async () => { if (!result) return; const text = [summaryHeaders, ...summaryRows(true)].map(row => row.map(value => String(value ?? '').replace(/[\t\r\n]/g, ' ')).join('\t')).join('\n'); try { if (typeof GM_setClipboard === 'function') GM_setClipboard(text, 'text'); else await navigator.clipboard.writeText(text); $('copy').textContent = '已复制'; clearTimeout(copyTimer); copyTimer = setTimeout(() => { $('copy').textContent = '复制汇总表'; }, 1600); } catch { setStatus('复制失败，请导出 CSV 或 Excel。'); } });
@@ -1736,17 +1804,17 @@ function mountReviewTools(container, callbacks = {}) {
   function exportSheets() {
     const sheets = [];
     if (result) {
-    const projectHeaders = ['项目ID', '项目名称', '通过次数', '驳回次数', '审核次数', '通过率'];
-    const sourceHeaders = ['项目ID', '项目名称', '标注员ID', '标注员', '通过次数', '驳回次数', '通过+驳回', '通过率', '平台被审核总量', '说明'];
-    const issueRows = [['统计口径', '', '', '', '', `来源：数据统计/标注信息；通过率=标注通过总量÷（标注通过总量+标注被驳回总量），不计申诉通过；未逐条读取历史。`], ['时间范围', '', '', '', '', `${$('startDate').value || '不限'} 至 ${$('endDate').value || '不限'}（含首尾日期）`], ...result.failures.map(item => ['读取失败', item.project_id, item.task_id, '', '', item.message]), ...result.issues.map(item => ['待核对', '', '', '', '', item.message || String(item)])];
+    const projectHeaders = ['项目ID', '项目名称', '通过次数', '驳回次数', '审核次数', '通过率', '标注数量', 'Regions数量', '工作区名称'];
+    const sourceHeaders = ['项目ID', '项目名称', '标注员ID', '标注员', '通过次数', '驳回次数', '通过+驳回', '通过率', '平台被审核总量', '说明', '标注数量', 'Regions数量', '工作区名称'];
+    const issueRows = [['统计口径', '', '', '', '', `来源：数据统计/标注信息；通过率=标注通过总量÷（标注通过总量+标注被驳回总量），不计申诉通过；未逐条读取历史。标注数量=标注提交总数（不含返修和返工）；Regions=同范围区域数；缺失值不当0。工作区名称缺失时用项目名称。`], ['时间范围', '', '', '', '', `${$('startDate').value || '不限'} 至 ${$('endDate').value || '不限'}（含首尾日期）`], ...result.failures.map(item => ['读取失败', item.project_id, item.task_id, '', '', item.message]), ...result.issues.map(item => ['待核对', '', '', '', '', item.message || String(item)])];
     sheets.push(
       { name: '标注员通过率', headers: summaryHeaders, rows: summaryRows(false), percentColumns: [4] },
-      { name: '项目汇总', headers: projectHeaders, rows: result.projects.map(project => [project.project_id, project.project_name, project.pass_count, project.reject_count, project.total_count, project.pass_rate]), percentColumns: [5] },
-      { name: '数据统计明细', headers: sourceHeaders, rows: result.rows.map(row => [row.project_id, row.project_name, row.annotator_id, row.annotator, row.pass_count, row.reject_count, row.total_count, row.pass_rate, row.source_reviewed_total, row.note]), percentColumns: [7] },
+      { name: '项目汇总', headers: projectHeaders, rows: result.projects.map(project => [project.project_id, project.project_name, project.pass_count, project.reject_count, project.total_count, project.pass_rate, project.annotation_count, project.region_count, project.workspace_name]), percentColumns: [5] },
+      { name: '数据统计明细', headers: sourceHeaders, rows: result.rows.map(row => [row.project_id, row.project_name, row.annotator_id, row.annotator, row.pass_count, row.reject_count, row.total_count, row.pass_rate, row.source_reviewed_total, row.note, row.annotation_count, row.region_count, row.workspace_name]), percentColumns: [7] },
       { name: '待核对与口径', headers: ['类型', '项目ID', '任务ID', '标注员', '结果', '说明'], rows: issueRows },
     );
     }
-    if (commentResult) sheets.push(...Comments.commentProjectSheets(commentResult, projectRows));
+    if (commentResult) sheets.push(...Comments.commentProjectSheets(commentResult, contextCache?.rows || projectRows));
     return sheets;
   }
   $('excel').addEventListener('click', () => {
@@ -1761,7 +1829,7 @@ function mountReviewTools(container, callbacks = {}) {
   });
   $('commentExcel').addEventListener('click', () => {
     if (!commentResult) return;
-    try { save(Core.workbookBytes(Comments.commentProjectSheets(commentResult, projectRows)), `项目标注员评论_${commentsNeedReview() ? '待核对_' : ''}${dateStamp()}.xlsx`, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'); }
+    try { save(Core.workbookBytes(Comments.commentProjectSheets(commentResult, contextCache?.rows || projectRows)), `项目标注员评论_${commentsNeedReview() ? '待核对_' : ''}${dateStamp()}.xlsx`, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'); }
     catch (error) { setStatus(`评论导出失败：${error.message}`); }
   });
   return {
