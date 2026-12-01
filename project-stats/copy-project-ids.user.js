@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Insta360 项目 ID 一键复制
 // @namespace    local.insta360.project-ids
-// @version      2.0.4
+// @version      2.0.5
 // @description  统计数据统一入口：项目ID、进度周报、历史通过率和按标注员合并评论。
 // @match        https://label.insta360.com/*
 // @homepageURL  https://github.com/chengzi-1225/Insta360-chengzi
@@ -17,7 +17,7 @@
 (function () {
 'use strict';
 if (window.top !== window.self || document.documentElement.hasAttribute('data-i360-stats-loaded')) return;
-document.documentElement.setAttribute('data-i360-stats-loaded', '2.0.4');
+document.documentElement.setAttribute('data-i360-stats-loaded', '2.0.5');
 const Core = (() => {
 const DEFAULT_ORIGIN = 'https://label.insta360.com';
 const FIELD_NAMES = ['url', 'reviewer', 'annotator', 'result', 'reason', 'comment', 'ratio', 'image', 'attachment'];
@@ -696,7 +696,9 @@ async function loadProjectContexts(projectIds, { requestJSON, origin = 'https://
     for (const row of contexts.values()) if (!row.workspace_name) row.workspace_name = names.get(row.workspace_id) || '';
   }
   contextAbort(signal);
-  return [...contexts.values()].map(row => ({...row, project_name: row.project_name || `项目 ${row.project_id}`, workspace_name: row.workspace_name || row.project_name || `项目 ${row.project_id}`}));
+  return [...contexts.values()].map(row => ({...row,
+    ownership_key: row.workspace_name ? (row.workspace_id ? `workspace-id:${row.workspace_id}` : `workspace-name:${row.workspace_name}`) : `project:${row.project_id}`,
+    project_name: row.project_name || `项目 ${row.project_id}`, workspace_name: row.workspace_name || row.project_name || `项目 ${row.project_id}`}));
 }
 
 function statsId(value) {
@@ -780,7 +782,13 @@ async function collectProjectStatistics(projectIds, { requestJSON, origin = 'htt
   }
   statsAbort(signal);
   const people = new Map();
-  const projects = new Map(ids.map(project_id => [project_id, { project_id, project_name: projectRows.find(row => String(row.project_id) === project_id)?.project_name || '', workspace_name: projectRows.find(row => String(row.project_id) === project_id)?.workspace_name || '', pass_count: 0, reject_count: 0, total_count: 0, annotation_count: 0, region_count: 0 }]));
+  const contexts = new Map(projectRows.map(row => [String(row.project_id), row]));
+  const projects = new Map(ids.map(project_id => {
+    const context = contexts.get(project_id) || {};
+    return [project_id, { project_id, project_name: context.project_name || '', workspace_name: context.workspace_name || '', workspace_id: statsId(context.workspace_id),
+      ownership_key: context.ownership_key || (context.workspace_name ? (statsId(context.workspace_id) ? `workspace-id:${context.workspace_id}` : `workspace-name:${context.workspace_name}`) : `project:${project_id}`),
+      pass_count: 0, reject_count: 0, total_count: 0, annotation_count: 0, region_count: 0 }];
+  }));
   const rows = [];
   for (const row of raw) {
     const projectId = String(row.project_id), userId = String(row.id), stat = row.stats;
@@ -793,21 +801,24 @@ async function collectProjectStatistics(projectIds, { requestJSON, origin = 'htt
     const mismatch = stat.reviewed_total != null && (!statsCount(stat.reviewed_total) || stat.reviewed_total !== total);
     const note = [mismatch ? `平台被审核总量 ${stat.reviewed_total} 与通过+驳回 ${total} 不一致；通过率仍使用通过÷（通过+驳回）。` : '', productionNote].filter(Boolean).join('；');
     if (note) issues.push({ message: `项目 ${projectId} / ${statsName(row)}：${note}` });
-    const projectName = String(row.project_title || projects.get(projectId).project_name || `项目 ${projectId}`);
-    const workspaceName = String(row.workspace_name || projects.get(projectId).workspace_name || projectName);
-    rows.push({ workspace_name: workspaceName, annotation_count: annotationCount, region_count: regionCount, project_id: projectId, project_name: projectName, annotator_id: userId, annotator: statsName(row), pass_count: pass, reject_count: reject, total_count: total, pass_rate: total ? pass / total : null, source_reviewed_total: stat.reviewed_total ?? null, note });
-    if (!people.has(userId)) people.set(userId, { annotator_id: userId, annotator: statsName(row), pass_count: 0, reject_count: 0, total_count: 0, annotation_count: 0, region_count: 0 });
     const project = projects.get(projectId);
+    const projectName = String(row.project_title || project.project_name || `项目 ${projectId}`);
+    const workspaceName = String(row.workspace_name || project.workspace_name || projectName);
+    const workspaceId = statsId(row.workspace_id) || project.workspace_id;
+    const ownershipKey = row.workspace_name ? (workspaceId ? `workspace-id:${workspaceId}` : `workspace-name:${workspaceName}`) : project.ownership_key;
+    const personKey = JSON.stringify([ownershipKey, userId]);
+    rows.push({ ownership_key: ownershipKey, workspace_name: workspaceName, annotation_count: annotationCount, region_count: regionCount, project_id: projectId, project_name: projectName, annotator_id: userId, annotator: statsName(row), pass_count: pass, reject_count: reject, total_count: total, pass_rate: total ? pass / total : null, source_reviewed_total: stat.reviewed_total ?? null, note });
+    if (!people.has(personKey)) people.set(personKey, { ownership_key: ownershipKey, workspace_name: workspaceName, annotator_id: userId, annotator: statsName(row), pass_count: 0, reject_count: 0, total_count: 0, annotation_count: 0, region_count: 0 });
     project.project_name = projectName; project.workspace_name = workspaceName;
-    for (const target of [people.get(userId), project]) {
+    for (const target of [people.get(personKey), project]) {
       target.pass_count += pass; target.reject_count += reject; target.total_count += total;
       target.annotation_count = statsAddCount(target.annotation_count, annotationCount); target.region_count = statsAddCount(target.region_count, regionCount);
     }
   }
-  const peopleRows = [...people.values()].map(person => ({...statsFinish(person), workspace_name: statsLabels(rows.filter(row => row.annotator_id === person.annotator_id), 'workspace_name'), project_name: statsLabels(rows.filter(row => row.annotator_id === person.annotator_id), 'project_name')})).sort((a, b) => a.annotator.localeCompare(b.annotator, 'zh-CN') || a.annotator_id.localeCompare(b.annotator_id, 'en', { numeric: true }));
+  const peopleRows = [...people.values()].map(person => ({...statsFinish(person), project_name: statsLabels(rows.filter(row => row.ownership_key === person.ownership_key && row.annotator_id === person.annotator_id), 'project_name')})).sort((a, b) => a.workspace_name.localeCompare(b.workspace_name, 'zh-CN') || a.ownership_key.localeCompare(b.ownership_key, 'en', { numeric: true }) || a.annotator.localeCompare(b.annotator, 'zh-CN') || a.annotator_id.localeCompare(b.annotator_id, 'en', { numeric: true }));
   const names = new Map();
-  for (const person of peopleRows) names.set(person.annotator, (names.get(person.annotator) || 0) + 1);
-  for (const person of peopleRows) if (names.get(person.annotator) > 1) person.annotator += `（ID ${person.annotator_id}）`;
+  for (const person of peopleRows) { if (!names.has(person.annotator)) names.set(person.annotator, new Set()); names.get(person.annotator).add(person.annotator_id); }
+  for (const person of peopleRows) if (names.get(person.annotator).size > 1) person.annotator += `（ID ${person.annotator_id}）`;
   const totals = statsFinish(peopleRows.reduce((sum, row) => ({ pass_count: sum.pass_count + row.pass_count, reject_count: sum.reject_count + row.reject_count, total_count: sum.total_count + row.total_count, annotation_count: statsAddCount(sum.annotation_count, row.annotation_count), region_count: statsAddCount(sum.region_count, row.region_count) }), { pass_count: 0, reject_count: 0, total_count: 0, annotation_count: 0, region_count: 0 }));
   for (const project of projects.values()) { project.project_name ||= `项目 ${project.project_id}`; project.workspace_name ||= project.project_name; }
   return { source: 'data-statistics', projectIds: ids, projectRows: [...projects.values()].map(({ project_id, project_name, workspace_name }) => ({ project_id, project_name, workspace_name })), projects: [...projects.values()].map(statsFinish), people: peopleRows, totals, rows, allRows: raw, failures, issues, complete: failures.length === 0 && issues.length === 0 };
@@ -1627,8 +1638,8 @@ function mountReviewTools(container, callbacks = {}) {
         <div id="status" role="status" aria-live="polite">先读取当前页面项目，勾选后统计通过率或读取评论。</div><progress id="progress" max="1" value="0" hidden></progress>
         <section id="results" hidden>
           <div id="metrics"></div><div id="warning" class="warning" hidden></div>
-          <div class="resultbar"><strong>2. 标注员汇总</strong><button id="copy" type="button">复制汇总表</button><button id="csv" type="button">导出汇总 CSV</button><button id="excel" class="primary" type="button">导出完整 Excel</button></div>
-          <div class="tablewrap"><table><thead><tr><th>标注员</th><th>通过次数</th><th>驳回次数</th><th>审核次数</th><th>通过率</th><th>状态</th><th>标注数量</th><th>Regions数量</th><th>工作区名称</th><th>项目名称</th></tr></thead><tbody id="body"></tbody></table></div>
+          <div class="resultbar"><strong>2. 项目所属 / 标注员汇总</strong><button id="copy" type="button">复制汇总表</button><button id="csv" type="button">导出汇总 CSV</button><button id="excel" class="primary" type="button">导出完整 Excel</button></div>
+          <div class="tablewrap"><table><thead><tr><th>项目所属</th><th>姓名</th><th>标注提交总数</th><th>标注通过总量</th><th>标注被驳回总量</th><th>标注准确率</th><th>Regions数量</th></tr></thead><tbody id="body"></tbody></table></div>
           <details id="notes"><summary>历史记录与待核对说明</summary><div class="detailsbody" id="details"></div></details>
         </section>
         <section id="commentResults" hidden>
@@ -1637,7 +1648,7 @@ function mountReviewTools(container, callbacks = {}) {
           <div class="tablewrap"><table><thead><tr><th>项目</th><th>标注员</th><th>涉及任务数</th><th>已读评论数</th><th>状态</th><th>工作区名称</th></tr></thead><tbody id="commentBody"></tbody></table></div>
           <details><summary>评论读取说明</summary><div id="commentDetails" class="detailsbody"></div></details>
         </section>
-        <div id="rules"><p>通过率 = 数据统计的标注通过总量 ÷（标注通过总量 + 标注被驳回总量）。不额外计入申诉通过量。</p><p>直接按所选项目和日期查询平台“数据统计”的标注信息，包含首尾日期；不再逐条读取任务历史。平台被审核总量与通过+驳回不一致时，保留原值并标记待核对。</p><p>标注数量使用平台标注提交总数（不含返修和返工），Regions数量按相同项目、日期读取；缺失值显示待核对。工作区名称缺失时用项目名称。</p><p>评论 Excel 每个项目各有标注员汇总、逐条评论明细，另附有评论的任务汇总和读取状态；已解决及图片评论也保留。优先按标注员账号 ID 合并，归属不明的按任务分开标记待核对。</p><p>两项读取均完成后，“导出完整 Excel”同时包含通过率和评论。长评论分行保留。</p></div>
+        <div id="rules"><p>通过率 = 数据统计的标注通过总量 ÷（标注通过总量 + 标注被驳回总量）。不额外计入申诉通过量。</p><p>直接按所选项目和日期查询平台“数据统计”的标注信息，包含首尾日期；不再逐条读取任务历史。平台被审核总量与通过+驳回不一致时，保留原值并标记待核对。</p><p>项目所属优先工作区名称，缺失时用项目名称；同一所属、同一账号合并，不同所属分别统计。标注提交总数不含返修和返工；Regions数量按相同项目、日期读取，缺失值显示待核对。</p><p>评论 Excel 每个项目各有标注员汇总、逐条评论明细，另附有评论的任务汇总和读取状态；已解决及图片评论也保留。优先按标注员账号 ID 合并，归属不明的按任务分开标记待核对。</p><p>两项读取均完成后，“导出完整 Excel”同时包含通过率和评论。长评论分行保留。</p></div>
       </main>
     </section></div>`;
   root.append(layout);
@@ -1788,15 +1799,15 @@ function mountReviewTools(container, callbacks = {}) {
   }
   function render() {
     $('results').hidden = false; $('metrics').replaceChildren(); $('body').replaceChildren();
-    const metrics = [['选中项目', result.projects.length], ['历史通过', result.totals.pass_count], ['历史驳回', result.totals.reject_count], ['审核次数', result.totals.total_count], ['整体通过率', percent(result.totals.pass_rate)], ['标注数量', cellValue(result.totals.annotation_count)], ['Regions数量', cellValue(result.totals.region_count)]];
+    const metrics = [['选中项目', result.projects.length], ['标注提交总数', cellValue(result.totals.annotation_count)], ['标注通过总量', result.totals.pass_count], ['标注被驳回总量', result.totals.reject_count], ['标注准确率', percent(result.totals.pass_rate)], ['Regions数量', cellValue(result.totals.region_count)]];
     for (const [name, value] of metrics) { const box = document.createElement('div'); box.className = 'metric'; const label = document.createElement('span'), strong = document.createElement('strong'); label.textContent = name; strong.textContent = value; box.append(label, strong); $('metrics').append(box); }
-    for (const person of result.people) { const tr = document.createElement('tr'); for (const value of [person.annotator, person.pass_count, person.reject_count, person.total_count, percent(person.pass_rate), result.complete ? '已核对' : '待核对', person.annotation_count, person.region_count, person.workspace_name, person.project_name]) { const td = document.createElement('td'); td.textContent = cellValue(value); tr.append(td); } $('body').append(tr); }
+    for (const row of summaryRows(true)) { const tr = document.createElement('tr'); for (const value of row) { const td = document.createElement('td'); td.textContent = cellValue(value); tr.append(td); } $('body').append(tr); }
     $('warning').hidden = result.complete; $('warning').textContent = '数据统计读取不完整或平台计数存在差异；当前结果仅含已读有效汇总，说明见下方和 Excel。';
     const lines = [...result.failures.map(item => `[读取失败] 项目 ${item.project_id}${item.task_id ? ` / 任务 ${item.task_id}` : ''}：${item.message}`), ...result.issues.map(item => `[待核对] ${item.message || item}`)];
     $('details').textContent = lines.join('\n') || '已按项目和日期读取平台数据统计全部汇总；没有逐条读取任务历史。无审核记录的通过率显示为“—”。'; $('notes').open = !result.complete || !!lines.length;
   }
-  const summaryHeaders = ['标注员', '通过次数', '驳回次数', '审核次数', '通过率', '统计状态', '标注数量', 'Regions数量', '工作区名称', '项目名称'];
-  const summaryRows = formatted => result.people.map(person => [person.annotator, person.pass_count, person.reject_count, person.total_count, formatted ? percent(person.pass_rate) : person.pass_rate, result.complete ? '已核对' : '待核对', person.annotation_count, person.region_count, person.workspace_name, person.project_name]);
+  const summaryHeaders = ['项目所属', '姓名', '标注提交总数', '标注通过总量', '标注被驳回总量', '标注准确率', 'Regions数量'];
+  const summaryRows = formatted => result.people.map(person => [person.workspace_name || person.project_name, person.annotator, person.annotation_count, person.pass_count, person.reject_count, formatted ? percent(person.pass_rate) : person.pass_rate, person.region_count]);
   function save(bytes, name, type) { const url = URL.createObjectURL(new Blob([bytes], { type })); const anchor = document.createElement('a'); anchor.href = url; anchor.download = name; root.append(anchor); anchor.click(); anchor.remove(); setTimeout(() => URL.revokeObjectURL(url), 30000); }
   const dateStamp = () => new Date().toISOString().replace(/[-:]/g, '').slice(0, 15).replace('T', '_');
   $('copy').addEventListener('click', async () => { if (!result) return; const text = [summaryHeaders, ...summaryRows(true)].map(row => row.map(value => String(value ?? '').replace(/[\t\r\n]/g, ' ')).join('\t')).join('\n'); try { if (typeof GM_setClipboard === 'function') GM_setClipboard(text, 'text'); else await navigator.clipboard.writeText(text); $('copy').textContent = '已复制'; clearTimeout(copyTimer); copyTimer = setTimeout(() => { $('copy').textContent = '复制汇总表'; }, 1600); } catch { setStatus('复制失败，请导出 CSV 或 Excel。'); } });
@@ -1806,9 +1817,9 @@ function mountReviewTools(container, callbacks = {}) {
     if (result) {
     const projectHeaders = ['项目ID', '项目名称', '通过次数', '驳回次数', '审核次数', '通过率', '标注数量', 'Regions数量', '工作区名称'];
     const sourceHeaders = ['项目ID', '项目名称', '标注员ID', '标注员', '通过次数', '驳回次数', '通过+驳回', '通过率', '平台被审核总量', '说明', '标注数量', 'Regions数量', '工作区名称'];
-    const issueRows = [['统计口径', '', '', '', '', `来源：数据统计/标注信息；通过率=标注通过总量÷（标注通过总量+标注被驳回总量），不计申诉通过；未逐条读取历史。标注数量=标注提交总数（不含返修和返工）；Regions=同范围区域数；缺失值不当0。工作区名称缺失时用项目名称。`], ['时间范围', '', '', '', '', `${$('startDate').value || '不限'} 至 ${$('endDate').value || '不限'}（含首尾日期）`], ...result.failures.map(item => ['读取失败', item.project_id, item.task_id, '', '', item.message]), ...result.issues.map(item => ['待核对', '', '', '', '', item.message || String(item)])];
+    const issueRows = [['统计口径', '', '', '', '', `来源：数据统计/标注信息；通过率=标注通过总量÷（标注通过总量+标注被驳回总量），不计申诉通过；未逐条读取历史。标注数量=标注提交总数（不含返修和返工）；Regions=同范围区域数；缺失值不当0。项目所属优先工作区名称，缺失时用项目名称；同一所属同一账号合并，不同所属分别统计，准确率按合计通过÷合计（通过+驳回）。`], ['时间范围', '', '', '', '', `${$('startDate').value || '不限'} 至 ${$('endDate').value || '不限'}（含首尾日期）`], ...result.failures.map(item => ['读取失败', item.project_id, item.task_id, '', '', item.message]), ...result.issues.map(item => ['待核对', '', '', '', '', item.message || String(item)])];
     sheets.push(
-      { name: '标注员通过率', headers: summaryHeaders, rows: summaryRows(false), percentColumns: [4] },
+      { name: '标注员通过率', headers: summaryHeaders, rows: summaryRows(false), percentColumns: [5] },
       { name: '项目汇总', headers: projectHeaders, rows: result.projects.map(project => [project.project_id, project.project_name, project.pass_count, project.reject_count, project.total_count, project.pass_rate, project.annotation_count, project.region_count, project.workspace_name]), percentColumns: [5] },
       { name: '数据统计明细', headers: sourceHeaders, rows: result.rows.map(row => [row.project_id, row.project_name, row.annotator_id, row.annotator, row.pass_count, row.reject_count, row.total_count, row.pass_rate, row.source_reviewed_total, row.note, row.annotation_count, row.region_count, row.workspace_name]), percentColumns: [7] },
       { name: '待核对与口径', headers: ['类型', '项目ID', '任务ID', '标注员', '结果', '说明'], rows: issueRows },
