@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Label Studio 自动构图（以主体为中心）
 // @namespace    https://label.insta360.com/
-// @version      2.11.1
+// @version      2.11.2
 // @description  仅提示画面边缘人头，绿色虚线检查；保留ID倍率、清理撤销与自动构图
 // @author       chengzi
 // @match        https://label.insta360.com/*
@@ -41,6 +41,7 @@
  *  v2.10.1：倍率移至原生ID旁，差值、清理与撤销移至ID操作区，隐藏浮窗仍可使用。
  *  v2.11.0：ID区增加人头检测开关，绿色虚线提示旁人人头，支持边缘裁切、开关记忆和局部补查。
  *  v2.11.1：人头提示限定画面外圈5%，原图与预览分别判断，中央人头不显示提示。
+ *  v2.11.2：边缘范围放宽至10%，取消静止时高频布局，拖框暂停识别，普通裁切复用缓存。
  * ===================================================================== */
 
 (function () {
@@ -4173,7 +4174,7 @@
           <label>差值 ≤ <select data-zoom-threshold aria-label="倍率差值">${[1,2,3,4,5,6].map(n=>`<option value="${n/10}">${(n/10).toFixed(1)}x</option>`).join('')}</select></label>
           <button type="button" data-act="zoom-cleanup">一键清理</button></div>
           <div class="lsac-zoom-status"><span data-zoom-summary role="status" aria-live="polite"></span><button type="button" data-act="zoom-undo">撤销</button></div>
-          <div class="lsac-zoom-controls"><label title="仅提示进入画面外圈5%的人头，绿色虚线，不写入标注"><input type="checkbox" data-head-hints>边缘人头</label>
+          <div class="lsac-zoom-controls"><label title="仅提示进入画面外圈10%的人头，绿色虚线，不写入标注；拖框时暂停，松手后更新"><input type="checkbox" data-head-hints>边缘人头</label>
           <label title="未标主体时按最大人头估计主角；勾选后也提示边缘的主角人头"><input type="checkbox" data-head-main>含主角</label><button type="button" data-head-retry hidden>重检</button></div>
           <span data-head-status role="status" aria-live="polite"></span>`;
         toolbar.querySelector('[data-head-hints]').addEventListener('change',e=>HeadHints.setEnabled(e.target.checked));
@@ -5103,7 +5104,9 @@
 
   const HeadHints = {
     timer:0,raf:0,revision:0,pending:null,entries:new Map(),failures:new Map(),context:null,note:'',stopped:false,
+    interacting:false,settleUntil:0,interactionTimer:0,
     setEnabled(enabled) {
+      this.interacting=false;this.settleUntil=0;clearTimeout(this.interactionTimer);this.interactionTimer=0;
       STATE.headHints=!!enabled;savePrefs();this.revision++;this.clear();
       this.note=enabled?'等待检测…':'';this.sync();
       if(enabled&&!this.stopped)this.update();
@@ -5195,7 +5198,7 @@
     },
     atEdge(box) {
       if(!Array.isArray(box)||box.length!==4||!box.every(Number.isFinite))return false;
-      const [x,y,w,h]=box,right=x+w,bottom=y+h,margin=.05;
+      const [x,y,w,h]=box,right=x+w,bottom=y+h,margin=.10;
       return w>0&&h>0&&x<1&&y<1&&right>0&&bottom>0&&(x<=margin||y<=margin||right>=1-margin||bottom>=1-margin);
     },
     visible(heads,kind) {
@@ -5220,17 +5223,20 @@
     },
     layout() {
       if(!STATE.headHints||this.stopped||this.key()!==this.context?.key||LS.annotation()!==this.context?.annotation){this.clear();return;}
+      if(this.interacting||Date.now()<this.settleUntil||!this.entries.size)return;
       const active=new Map(this.surfaces().map(s=>[s.kind,s.node]));
       for(const [kind,entry]of this.entries){
         const geo=this.geometry(entry.node);
         if(!geo||active.get(kind)!==entry.node||document.hidden){entry.layer?.remove();entry.layer=null;continue;}
         let layer=entry.layer;
         if(!layer){layer=document.createElement('div');layer.className='lsac-head-layer';layer.dataset.headTarget=kind;layer.setAttribute('aria-hidden','true');layer.style.cssText='position:fixed;pointer-events:none;overflow:hidden;z-index:2147481999';document.body.append(layer);entry.layer=layer;}
-        const {full,clip}=geo;Object.assign(layer.style,{left:clip.left+'px',top:clip.top+'px',width:clip.width+'px',height:clip.height+'px'});
+        if(layer.hidden)layer.hidden=false;
+        const {full,clip}=geo;
         const rotation=kind==='source'?this.rotation():0;
         if(rotation%90!==0){layer.remove();entry.layer=null;continue;}
         const heads=this.visible(entry.heads,kind),signature=JSON.stringify([full,clip,rotation,heads.map(h=>h.bbox)]);
         if(entry.signature===signature&&layer.childElementCount===heads.length)continue;entry.signature=signature;
+        Object.assign(layer.style,{left:clip.left+'px',top:clip.top+'px',width:clip.width+'px',height:clip.height+'px'});
         layer.replaceChildren();
         for(const h of heads){
           const [x,y,w,hg]=this.displayBox(h.bbox,rotation),box=document.createElement('div');box.className='lsac-head-box';
@@ -5240,28 +5246,32 @@
       }
     },
     async update(force=false) {
-      if(!STATE.headHints||this.stopped||document.hidden)return;
+      if(!STATE.headHints||this.stopped||document.hidden||this.interacting||Date.now()<this.settleUntil)return;
       const key=this.key(),annotation=LS.annotation();
       if(!key||!annotation){this.clear();return;}
       if(key!==this.context?.key||annotation!==this.context?.annotation){this.revision++;this.clear();this.context={key,annotation};}
       if(force){this.revision++;this.clear();}
       if(this.pending)return this.pending;
-      const revision=this.revision,valid=()=>STATE.headHints&&!this.stopped&&revision===this.revision&&key===this.key()&&annotation===LS.annotation();
+      const revision=this.revision,valid=()=>STATE.headHints&&!this.stopped&&!this.interacting&&revision===this.revision&&key===this.key()&&annotation===LS.annotation();
       const work=(async()=>{
         const errors=[];let changed=false;
         for(const target of this.surfaces()){
           if(!valid())return;
           let stamp='';
           try{
-            const pixels=target.kind==='preview'?this.fingerprint(target.node):null;
-            stamp=target.kind==='source'?[target.node.currentSrc||target.node.src,target.node.naturalWidth,target.node.naturalHeight].join('|'):pixels+'|'+this.cropStamp();
+            const source=this.entries.get('source');
+            const projection=target.kind==='preview'&&source?this.projected(source.heads,target.node):null;
+            // 普通裁切只映射缓存的人头，不读canvas像素；全景等画面仍按实际像素检测。
+            const pixels=()=>projection!==null&&projection!==false?['projected',source.stamp,target.node.naturalWidth||target.node.width,target.node.naturalHeight||target.node.height].join('|'):this.fingerprint(target.node);
+            const previewStamp=()=>pixels()+'|'+this.cropStamp();
+            stamp=target.kind==='source'?[target.node.currentSrc||target.node.src,target.node.naturalWidth,target.node.naturalHeight].join('|'):previewStamp();
             const failed=this.failures.get(target.kind);
             if(failed&&failed.stamp===stamp&&Date.now()<failed.retryAt){errors.push(failed.message);continue;}
             const existing=this.entries.get(target.kind);
             if(existing?.node===target.node&&existing.stamp===stamp)continue;
             if(target.kind==='preview'&&existing){existing.layer?.remove();this.entries.delete('preview');}
             this.note='正在检测人头…';this.sync();
-            let heads=target.kind==='preview'&&this.entries.get('source')?this.projected(this.entries.get('source').heads,target.node):null;
+            let heads=projection;
             if(heads===null||heads===false){
               let image;
               try{image=await this.read(target.node);}catch(e){if(target.kind!=='source'||e.name!=='SecurityError')throw e;image=await detectionImage();}
@@ -5270,7 +5280,7 @@
             }
             if(!valid())return;
             // 推理期间切换裁切或媒体内容，丢弃结果，下一次轮询重试。
-            if(target.kind==='preview'&&this.fingerprint(target.node)+'|'+this.cropStamp()!==stamp)continue;
+            if(target.kind==='preview'&&previewStamp()!==stamp)continue;
             this.entries.get(target.kind)?.layer?.remove();
             this.failures.delete(target.kind);
             this.entries.set(target.kind,{...target,heads,stamp,layer:null});changed=true;this.layout();
@@ -5287,14 +5297,37 @@
       })();
       this.pending=work;try{await work;}finally{if(this.pending===work)this.pending=null;}
     },
+    scheduleLayout() {
+      if(this.raf||this.stopped||!STATE.headHints||this.interacting||Date.now()<this.settleUntil)return;
+      this.raf=requestAnimationFrame(()=>{this.raf=0;this.layout();});
+    },
+    beginInteraction(event) {
+      if(!STATE.headHints||this.stopped||!event.target?.closest||event.target.closest('.lsac-panel,#lsac-zoom-toolbar,.lsf-outliner'))return;
+      const target=event.target;
+      if(!target.closest('.lsf-editor,.lsf-object,.konvajs-content')&&![...this.entries.values()].some(e=>e.node===target||e.node.contains(target)))return;
+      this.interacting=true;this.revision++;clearTimeout(this.interactionTimer);this.interactionTimer=0;
+      cancelAnimationFrame(this.raf);this.raf=0;
+      for(const entry of this.entries.values())if(entry.layer&&!entry.layer.hidden)entry.layer.hidden=true;
+    },
+    endInteraction() {
+      if(!this.interacting)return;
+      this.interacting=false;this.settleUntil=Date.now()+220;clearTimeout(this.interactionTimer);
+      this.interactionTimer=setTimeout(()=>{this.interactionTimer=0;this.update();},240);
+    },
     watch() {
-      let last=0;
-      const loop=time=>{if(this.stopped)return;if(STATE.headHints&&time-last>=80){last=time;this.layout();}this.raf=requestAnimationFrame(loop);};
-      this.raf=requestAnimationFrame(loop);
+      if(this.timer)return;
+      this.onLayout=()=>this.scheduleLayout();this.onPointerDown=e=>this.beginInteraction(e);this.onPointerUp=()=>this.endInteraction();
+      window.addEventListener('resize',this.onLayout,{passive:true});window.addEventListener('scroll',this.onLayout,{capture:true,passive:true});
+      document.addEventListener('pointerdown',this.onPointerDown,{capture:true,passive:true});
+      window.addEventListener('pointerup',this.onPointerUp,true);window.addEventListener('pointercancel',this.onPointerUp,true);window.addEventListener('blur',this.onPointerUp);
       this.timer=setInterval(()=>{this.update();},700);
       if(STATE.headHints)this.update();
     },
-    stop(){this.stopped=true;this.revision++;clearInterval(this.timer);cancelAnimationFrame(this.raf);this.clear();}
+    stop(){
+      this.stopped=true;this.revision++;clearInterval(this.timer);this.timer=0;cancelAnimationFrame(this.raf);this.raf=0;clearTimeout(this.interactionTimer);this.interactionTimer=0;this.interacting=false;
+      window.removeEventListener('resize',this.onLayout);window.removeEventListener('scroll',this.onLayout,true);document.removeEventListener('pointerdown',this.onPointerDown,true);
+      window.removeEventListener('pointerup',this.onPointerUp,true);window.removeEventListener('pointercancel',this.onPointerUp,true);window.removeEventListener('blur',this.onPointerUp);this.clear();
+    }
   };
 
 
