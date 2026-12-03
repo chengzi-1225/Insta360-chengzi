@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Label Studio 自动构图（以主体为中心）
 // @namespace    https://label.insta360.com/
-// @version      2.11.0
-// @description  人头检测开关，绿色虚线提示旁人人头；保留ID倍率、清理撤销与自动构图
+// @version      2.11.1
+// @description  仅提示画面边缘人头，绿色虚线检查；保留ID倍率、清理撤销与自动构图
 // @author       chengzi
 // @match        https://label.insta360.com/*
 // @grant        none
@@ -40,6 +40,7 @@
  *  v2.10.0：显示现有框倍率，按主体与比例一键清理相近倍率，保留最小倍率并可整批撤销。
  *  v2.10.1：倍率移至原生ID旁，差值、清理与撤销移至ID操作区，隐藏浮窗仍可使用。
  *  v2.11.0：ID区增加人头检测开关，绿色虚线提示旁人人头，支持边缘裁切、开关记忆和局部补查。
+ *  v2.11.1：人头提示限定画面外圈5%，原图与预览分别判断，中央人头不显示提示。
  * ===================================================================== */
 
 (function () {
@@ -4172,8 +4173,8 @@
           <label>差值 ≤ <select data-zoom-threshold aria-label="倍率差值">${[1,2,3,4,5,6].map(n=>`<option value="${n/10}">${(n/10).toFixed(1)}x</option>`).join('')}</select></label>
           <button type="button" data-act="zoom-cleanup">一键清理</button></div>
           <div class="lsac-zoom-status"><span data-zoom-summary role="status" aria-live="polite"></span><button type="button" data-act="zoom-undo">撤销</button></div>
-          <div class="lsac-zoom-controls"><label title="绿色虚线提示，仅供检查，不写入标注"><input type="checkbox" data-head-hints>检测人头</label>
-          <label title="未标主体时按最大人头估计主角；勾选后显示全部"><input type="checkbox" data-head-main>含主角</label><button type="button" data-head-retry hidden>重检</button></div>
+          <div class="lsac-zoom-controls"><label title="仅提示进入画面外圈5%的人头，绿色虚线，不写入标注"><input type="checkbox" data-head-hints>边缘人头</label>
+          <label title="未标主体时按最大人头估计主角；勾选后也提示边缘的主角人头"><input type="checkbox" data-head-main>含主角</label><button type="button" data-head-retry hidden>重检</button></div>
           <span data-head-status role="status" aria-live="polite"></span>`;
         toolbar.querySelector('[data-head-hints]').addEventListener('change',e=>HeadHints.setEnabled(e.target.checked));
         toolbar.querySelector('[data-head-main]').addEventListener('change',e=>HeadHints.setIncludeMain(e.target.checked));
@@ -5192,8 +5193,14 @@
       return source.map(h=>{const [x,y,w,hg]=h.bbox;return{...h,bbox:[(x*100-crop.x)/crop.w,(y*100-crop.y)/crop.h,w*100/crop.w,hg*100/crop.h],sourceBox:h.bbox};})
         .filter(h=>h.bbox[0]<1&&h.bbox[1]<1&&h.bbox[0]+h.bbox[2]>0&&h.bbox[1]+h.bbox[3]>0);
     },
+    atEdge(box) {
+      if(!Array.isArray(box)||box.length!==4||!box.every(Number.isFinite))return false;
+      const [x,y,w,h]=box,right=x+w,bottom=y+h,margin=.05;
+      return w>0&&h>0&&x<1&&y<1&&right>0&&bottom>0&&(x<=margin||y<=margin||right>=1-margin||bottom>=1-margin);
+    },
     visible(heads,kind) {
-      if(STATE.headIncludeMain||!heads.length)return heads;
+      const edgeHeads=heads.filter(h=>this.atEdge(h.bbox));
+      if(STATE.headIncludeMain||!heads.length)return edgeHeads;
       const subjects=LS.subjectEntries().filter(s=>STATE.subjectIds.has(s.id));
       const mapped=kind==='preview'&&heads.every(h=>h.sourceBox);
       const source=mapped?(this.entries.get('source')?.heads||heads.map(h=>({...h,bbox:h.sourceBox}))):heads;
@@ -5209,7 +5216,7 @@
         // 没有主体框或全景投影无法对应时，按最大人头估计主角。
         primary.add(key(source.reduce((a,b)=>area(a)>=area(b)?a:b).bbox));
       }
-      return heads.filter(h=>!primary.has(key(mapped?h.sourceBox:h.bbox)));
+      return edgeHeads.filter(h=>!primary.has(key(mapped?h.sourceBox:h.bbox)));
     },
     layout() {
       if(!STATE.headHints||this.stopped||this.key()!==this.context?.key||LS.annotation()!==this.context?.annotation){this.clear();return;}
@@ -5274,7 +5281,7 @@
         }
         if(valid()){
           const count=[...this.entries].reduce((n,[kind,e])=>n+this.visible(e.heads,kind).length,0);
-          this.note=errors.length?errors.join('；'):count?`绿虚线提示 · ${STATE.headIncludeMain?'含主角':'旁人人头'}`:'未检测到需要提示的人头';
+          this.note=errors.length?errors.join('；'):count?`绿虚线提示 · 边缘人头${STATE.headIncludeMain?'（含主角）':''}`:'未检测到需要提示的边缘人头';
           if(!changed)this.layout();this.sync();
         }
       })();
