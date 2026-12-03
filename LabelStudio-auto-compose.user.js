@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Label Studio 自动构图（以主体为中心）
 // @namespace    https://label.insta360.com/
-// @version      2.10.1
-// @description  ID旁显示倍率，ID区域选择差值、清理与撤销；保留点选主体、自动构图与3.2x上限
+// @version      2.11.0
+// @description  人头检测开关，绿色虚线提示旁人人头；保留ID倍率、清理撤销与自动构图
 // @author       chengzi
 // @match        https://label.insta360.com/*
 // @grant        none
@@ -39,6 +39,7 @@
  *  v2.9.1：有效图片后台准备点选模型，连续点选复用可靠局部候选，减少点击后的等待。
  *  v2.10.0：显示现有框倍率，按主体与比例一键清理相近倍率，保留最小倍率并可整批撤销。
  *  v2.10.1：倍率移至原生ID旁，差值、清理与撤销移至ID操作区，隐藏浮窗仍可使用。
+ *  v2.11.0：ID区增加人头检测开关，绿色虚线提示旁人人头，支持边缘裁切、开关记忆和局部补查。
  * ===================================================================== */
 
 (function () {
@@ -50,6 +51,7 @@
 
   if (window.__LS_AUTO_COMPOSE__) {
     try { window.__LS_AUTO_COMPOSE__.CropZoom?.stop(); } catch (e) {}
+    try { window.__LS_AUTO_COMPOSE__.HeadHints?.stop(); } catch (e) {}
     try { window.__LS_AUTO_COMPOSE__.panel && window.__LS_AUTO_COMPOSE__.panel.remove(); } catch (e) {}
   }
   // 旧版「比例齐全度浮窗」还在跑的话它会重复渲染一套状态，提示一次即可
@@ -3029,6 +3031,8 @@
     autoPreview: true,// 改任何设置后自动重算预览
     autoPreviewPreference: true, // 用户的开关偏好；本图写入后的暂停不保存成永久关闭
     showZoom: true,
+    headHints: false,
+    headIncludeMain: false,
     zoomThreshold: 0.4,
     pick: {},         // 每个比例当前选中的方案序号 {crop_16_9: 0, ...}
     pos: null,        // 面板位置（拖动后记住）
@@ -3089,6 +3093,8 @@
       if (typeof p.scene === 'boolean') STATE.scene = p.scene;
       if (typeof p.multi === 'boolean') STATE.multi = p.multi;
       if (typeof p.showZoom === 'boolean') STATE.showZoom = p.showZoom;
+      if (typeof p.headHints === 'boolean') STATE.headHints = p.headHints;
+      if (typeof p.headIncludeMain === 'boolean') STATE.headIncludeMain = p.headIncludeMain;
       if (typeof p.zoomThreshold === 'number' && p.zoomThreshold >= 0.1 && p.zoomThreshold <= 0.6 &&
           Math.abs(p.zoomThreshold * 10 - Math.round(p.zoomThreshold * 10)) < 1e-9) STATE.zoomThreshold = p.zoomThreshold;
       // 旧版 autoPreview=false 可能是写入后自动保存的，升级时恢复写入前预览。
@@ -3128,6 +3134,8 @@
         scene: STATE.scene,
         multi: STATE.multi,
         showZoom: STATE.showZoom,
+        headHints: STATE.headHints,
+        headIncludeMain: STATE.headIncludeMain,
         zoomThreshold: STATE.zoomThreshold,
         autoPreview: STATE.autoPreviewPreference,
         autoPreviewPreference: STATE.autoPreviewPreference,
@@ -4163,7 +4171,13 @@
         toolbar.innerHTML = `<div class="lsac-zoom-controls"><label title="在比例ID旁显示原图倍率"><input type="checkbox" data-zoom-show>倍率</label>
           <label>差值 ≤ <select data-zoom-threshold aria-label="倍率差值">${[1,2,3,4,5,6].map(n=>`<option value="${n/10}">${(n/10).toFixed(1)}x</option>`).join('')}</select></label>
           <button type="button" data-act="zoom-cleanup">一键清理</button></div>
-          <div class="lsac-zoom-status"><span data-zoom-summary role="status" aria-live="polite"></span><button type="button" data-act="zoom-undo">撤销</button></div>`;
+          <div class="lsac-zoom-status"><span data-zoom-summary role="status" aria-live="polite"></span><button type="button" data-act="zoom-undo">撤销</button></div>
+          <div class="lsac-zoom-controls"><label title="绿色虚线提示，仅供检查，不写入标注"><input type="checkbox" data-head-hints>检测人头</label>
+          <label title="未标主体时按最大人头估计主角；勾选后显示全部"><input type="checkbox" data-head-main>含主角</label><button type="button" data-head-retry hidden>重检</button></div>
+          <span data-head-status role="status" aria-live="polite"></span>`;
+        toolbar.querySelector('[data-head-hints]').addEventListener('change',e=>HeadHints.setEnabled(e.target.checked));
+        toolbar.querySelector('[data-head-main]').addEventListener('change',e=>HeadHints.setIncludeMain(e.target.checked));
+        toolbar.querySelector('[data-head-retry]').addEventListener('click',()=>HeadHints.update(true));
         toolbar.querySelector('[data-act="zoom-cleanup"]').addEventListener('click', () => this.run());
         toolbar.querySelector('[data-act="zoom-undo"]').addEventListener('click', doUndo);
         toolbar.querySelector('[data-zoom-threshold]').addEventListener('change', e => this.setThreshold(Number(e.target.value)));
@@ -4220,6 +4234,9 @@
       const select = toolbar.querySelector('[data-zoom-threshold]');
       if (select.value !== String(STATE.zoomThreshold)) select.value = String(STATE.zoomThreshold);
       toolbar.querySelectorAll('button,input,select').forEach(node => { node.disabled = STATE.busy; });
+      // 人头提示是只读操作，标注写入时仍允许用户关闭。
+      toolbar.querySelectorAll('[data-head-hints],[data-head-main],[data-head-retry]').forEach(n=>{n.disabled=false;});
+      HeadHints.sync();
       const summary = current.reason && STATE.busy ? current.reason : current.targets.length ? `待删 ${current.targets.length} 个 · 保留小倍率` : current.reason;
       const note = toolbar.querySelector('[data-zoom-summary]');
       if (note.textContent !== summary) note.textContent = summary;
@@ -4995,6 +5012,285 @@
     }
   }
 
+  // 人头提示独立于正式标注和构图预览。Gold-YOLO N / PINTO0309，来源见 models/head-detection/。
+  const HeadDetector = {
+    model: null, loading: null,
+    asset: {
+      url: 'https://raw.githubusercontent.com/chengzi-1225/Insta360-chengzi/main/models/head-detection/gold-yolo-n-head-480x640.onnx',
+      bytes: 22522350, sha256: 'd8f88685962e1bb1dd11b9956395e33d702739caff193f787a318b3e9c1662ef'
+    },
+    async getModel(progress=()=>{}) {
+      if(this.model)return this.model;
+      if(this.loading)return this.loading;
+      this.loading=(async()=>{
+        progress('首次加载人头模型…');
+        await SubjectDetector.script([
+          'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.wasm.min.js',
+          'https://unpkg.com/onnxruntime-web@1.22.0/dist/ort.wasm.min.js'
+        ],()=>!!window.ort?.InferenceSession?.create);
+        const ort=window.ort;
+        if(ort.env.versions?.web&&ort.env.versions.web!=='1.22.0')throw new Error('识别程序版本冲突，请刷新重试');
+        ort.env.wasm.numThreads=1;ort.env.wasm.proxy=false;
+        ort.env.wasm.wasmPaths='https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/';
+        const bytes=await SubjectDetector.weights.call(this);
+        const session=await ort.InferenceSession.create(bytes,{executionProviders:['wasm'],graphOptimizationLevel:'all'});
+        if(session.inputNames.length!==1||session.outputNames.length!==1){await session.release?.();throw new Error('人头模型格式不匹配');}
+        this.model=session;return session;
+      })();
+      try{return await this.loading;}finally{this.loading=null;}
+    },
+    decode(output,width=640,height=480) {
+      const {dims,data}=output||{};
+      if(dims?.length!==3||dims[0]!==1||dims[2]!==6||!Number.isSafeInteger(dims[1])||dims[1]<1||dims[1]>30000||data?.length!==dims[1]*6)throw new Error('人头模型输出不匹配');
+      const heads=[];
+      for(let i=0;i<dims[1];i++){
+        const p=Array.from(data.subarray(i*6,i*6+6));
+        if(!p.every(Number.isFinite)||p[4]<0||p[4]>1||p[5]<0||p[5]>1||p[4]*p[5]<.28||p[2]<=0||p[3]<=0)continue;
+        const l=Math.max(0,(p[0]-p[2]/2)/width),t=Math.max(0,(p[1]-p[3]/2)/height);
+        const r=Math.min(1,(p[0]+p[2]/2)/width),b=Math.min(1,(p[1]+p[3]/2)/height);
+        if(r>l&&b>t)heads.push({bbox:[l,t,r-l,b-t],score:p[4]*p[5]});
+      }
+      return this.merge(heads);
+    },
+    merge(heads) {
+      const result=[];
+      for(const h of heads.slice().sort((a,b)=>b.score-a.score)){
+        const [x,y,w,hg]=h.bbox;
+        if(result.some(q=>{
+          const [qx,qy,qw,qh]=q.bbox,intersection=Math.max(0,Math.min(x+w,qx+qw)-Math.max(x,qx))*Math.max(0,Math.min(y+hg,qy+qh)-Math.max(y,qy));
+          return intersection/Math.max(w*hg+qw*qh-intersection,1e-9)>.4||intersection/Math.max(Math.min(w*hg,qw*qh),1e-9)>.75;
+        }))continue;
+        result.push(h);if(result.length>=100)break;
+      }
+      return result;
+    },
+    async detect(image,progress=()=>{},valid=()=>true) {
+      const model=await this.getModel(progress),W=image.width,H=image.height;
+      if(!valid())return[];
+      if(!(W>0&&H>0)||image.data?.length!==W*H*4)throw new Error('人头检测图片无效');
+      const source=document.createElement('canvas');source.width=W;source.height=H;
+      const sourceContext=source.getContext('2d');
+      const pixels=sourceContext.createImageData(W,H);pixels.data.set(image.data);sourceContext.putImageData(pixels,0,0);
+      const crops=[{x:0,y:0,w:W,h:H}];
+      // 保持头部比例；长画面分块补查，内部切断的候选丢弃，避免把半个身体误认成人头。
+      if(H/W>1.25){const span=Math.min(H,W);for(const y of [0,H-span])crops.push({x:0,y,w:W,h:span});}
+      else if(W/H>1.6){const span=Math.min(W,Math.round(H*1.25));for(const x of [0,W-span])crops.push({x,y:0,w:span,h:H});}
+      const all=[];
+      for(const crop of crops){
+        if(!valid())return[];
+        const canvas=document.createElement('canvas');canvas.width=640;canvas.height=480;
+        const ctx=canvas.getContext('2d',{willReadFrequently:true}),scale=Math.min(640/crop.w,480/crop.h);
+        const dw=Math.round(crop.w*scale),dh=Math.round(crop.h*scale),dx=Math.floor((640-dw)/2),dy=Math.floor((480-dh)/2);
+        ctx.fillStyle='#727272';ctx.fillRect(0,0,640,480);ctx.drawImage(source,crop.x,crop.y,crop.w,crop.h,dx,dy,dw,dh);
+        const rgba=ctx.getImageData(0,0,640,480).data,plane=640*480,data=new Float32Array(plane*3);
+        for(let i=0;i<plane;i++){data[i]=rgba[i*4]/255;data[plane+i]=rgba[i*4+1]/255;data[plane*2+i]=rgba[i*4+2]/255;}
+        const tensor=new window.ort.Tensor('float32',data,[1,3,480,640]);let outputs;
+        try{
+          outputs=await model.run({[model.inputNames[0]]:tensor});
+          for(const p of this.decode(outputs[model.outputNames[0]])){
+            if(crop!==crops[0]&&p.score<.34)continue;
+            const [x,y,w,h]=p.bbox,l=(x*640-dx)*crop.w/dw,t=(y*480-dy)*crop.h/dh,r=((x+w)*640-dx)*crop.w/dw,b=((y+h)*480-dy)*crop.h/dh;
+            if((crop.x>0&&l<3)||(crop.y>0&&t<3)||(crop.x+crop.w<W&&r>crop.w-3)||(crop.y+crop.h<H&&b>crop.h-3))continue;
+            const left=Math.max(0,crop.x+l),top=Math.max(0,crop.y+t),right=Math.min(W,crop.x+r),bottom=Math.min(H,crop.y+b);
+            if(right-left>=2&&bottom-top>=2)all.push({score:p.score,bbox:[left/W,top/H,(right-left)/W,(bottom-top)/H]});
+          }
+        }finally{tensor.dispose?.();if(outputs)Object.values(outputs).forEach(v=>v.dispose?.());}
+      }
+      return this.merge(all);
+    }
+  };
+
+  const HeadHints = {
+    timer:0,raf:0,revision:0,pending:null,entries:new Map(),failures:new Map(),context:null,note:'',stopped:false,
+    setEnabled(enabled) {
+      STATE.headHints=!!enabled;savePrefs();this.revision++;this.clear();
+      this.note=enabled?'等待检测…':'';this.sync();
+      if(enabled&&!this.stopped)this.update();
+    },
+    setIncludeMain(value){STATE.headIncludeMain=!!value;savePrefs();this.layout();this.sync();},
+    sync() {
+      document.querySelectorAll('[data-head-hints]').forEach(n=>{n.checked=STATE.headHints;});
+      document.querySelectorAll('[data-head-main]').forEach(n=>{n.checked=STATE.headIncludeMain;n.disabled=!STATE.headHints;});
+      document.querySelectorAll('[data-head-status]').forEach(n=>{if(n.textContent!==this.note)n.textContent=this.note;});
+      document.querySelectorAll('[data-head-retry]').forEach(n=>{n.hidden=!STATE.headHints;});
+    },
+    key(){try{return JSON.stringify([taskId(),location.href,LS.imageSrc(),LS.imageSize()]);}catch(e){return'';}},
+    clear(){for(const entry of this.entries.values())entry.layer?.remove();this.entries.clear();this.failures.clear();},
+    geometry(node) {
+      if(!node?.isConnected)return null;
+      const bounds=node.getBoundingClientRect(),style=getComputedStyle(node);
+      let {left,top,width,height}=bounds;
+      if(width<48||height<48)return null;
+      const nw=node.naturalWidth||node.videoWidth||node.width,nh=node.naturalHeight||node.videoHeight||node.height;
+      if(node.tagName==='IMG'&&(!node.complete||!nw))return null;
+      if(nw>0&&nh>0&&['contain','cover','scale-down','none'].includes(style.objectFit)){
+        const scale=style.objectFit==='none'?1:style.objectFit==='cover'?Math.max(width/nw,height/nh):Math.min(style.objectFit==='scale-down'?1:Infinity,width/nw,height/nh);
+        const w=nw*scale,h=nh*scale,position=(style.objectPosition||'50% 50%').split(/\s+/);
+        const offset=(s,space)=>s==='left'||s==='top'?0:s==='right'||s==='bottom'?space:s==='center'?space/2:s.endsWith('%')?space*parseFloat(s)/100:parseFloat(s)||0;
+        left+=offset(position[0],width-w);top+=offset(position[1]||'50%',height-h);width=w;height=h;
+      }
+      const full={left,top,width,height,right:left+width,bottom:top+height};
+      let l=Math.max(0,left,bounds.left),t=Math.max(0,top,bounds.top),r=Math.min(innerWidth,full.right,bounds.right),b=Math.min(innerHeight,full.bottom,bounds.bottom);
+      for(let p=node;p;p=p.parentElement){
+        const css=p===node?style:getComputedStyle(p);
+        if(p.hidden||css.display==='none'||['hidden','collapse'].includes(css.visibility)||css.opacity==='0')return null;
+        if(p===node||p===document.body)continue;
+        const box=p.getBoundingClientRect();
+        if(/hidden|clip|scroll|auto/.test(css.overflowX||css.overflow)){l=Math.max(l,box.left);r=Math.min(r,box.right);}
+        if(/hidden|clip|scroll|auto/.test(css.overflowY||css.overflow)){t=Math.max(t,box.top);b=Math.min(b,box.bottom);}
+      }
+      return r>l&&b>t?{full,clip:{left:l,top:t,width:r-l,height:b-t,right:r,bottom:b}}:null;
+    },
+    surfaces() {
+      const excluded='.lsac-panel,.lsac-head-layer,.lsac-overlay-root,#__crop_tools_panel,.lsf-comments-list,.lsf-comments,.lsf-outliner-tree,[role="dialog"],button';
+      const ctl=LS.store()?.names?.get(LS.imageName());
+      const original=ctl?.imageRef?.tagName==='IMG'?ctl.imageRef:[...document.querySelectorAll('img[alt="LS"]')].find(n=>!n.closest(excluded)&&this.geometry(n))||LS._imgEl();
+      const main=this.geometry(original);if(!main)return[];
+      const result=[{kind:'source',node:original}];
+      const editor=original.closest('.lsf-editor,#label-studio,#label-studio-dm,#review-studio-dm')||original.closest('.lsf-object')?.parentElement;
+      if(!editor)return result;
+      const a=main.clip,scope=original.closest('.lsf-editor'),candidates=[];
+      for(const node of editor.querySelectorAll('img,canvas,video')){
+        if(node===original||node.closest(excluded)||(scope&&node.closest('.lsf-editor')!==scope))continue;
+        const geo=this.geometry(node);if(!geo)continue;
+        const b=geo.clip,gap=b.left-a.right,overlap=Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top);
+        if(gap>=-2&&gap<=Math.max(300,a.width)&&overlap>=Math.min(a.height,b.height)*.25)candidates.push({node,gap,area:b.width*b.height});
+      }
+      candidates.sort((a,b)=>a.gap-b.gap||b.area-a.area);
+      if(candidates[0])result.push({kind:'preview',node:candidates[0].node});return result;
+    },
+    read(node) {
+      const W=node.naturalWidth||node.videoWidth||node.width,H=node.naturalHeight||node.videoHeight||node.height;
+      if(!(W>0&&H>0))throw new Error('等待图片加载');
+      const scale=Math.min(1,1600/Math.max(W,H)),canvas=document.createElement('canvas');canvas.width=Math.max(1,Math.round(W*scale));canvas.height=Math.max(1,Math.round(H*scale));
+      const ctx=canvas.getContext('2d',{willReadFrequently:true});ctx.drawImage(node,0,0,canvas.width,canvas.height);
+      const data=ctx.getImageData(0,0,canvas.width,canvas.height);
+      // 已清空的 WebGL 帧不能当作无人；稍后重新抓取。
+      if(!data.data.some((v,i)=>i%4===3&&v>0))throw new Error('预览画面暂不可读取，请稍后重试');
+      return data;
+    },
+    fingerprint(node) {
+      if(node.tagName==='IMG')return[node.currentSrc||node.src,node.naturalWidth,node.naturalHeight].join('|');
+      const canvas=document.createElement('canvas');canvas.width=40;canvas.height=40;
+      const ctx=canvas.getContext('2d',{willReadFrequently:true});ctx.drawImage(node,0,0,40,40);
+      const data=ctx.getImageData(0,0,40,40).data;let hash=2166136261;
+      for(const v of data)hash=Math.imul(hash^v,16777619);return[node.width,node.height,hash>>>0].join('|');
+    },
+    crop() {
+      const an=LS.annotation(),ids=new Set(LS.selectedRegionIds(an));
+      return ASPECT_DEFS.flatMap(a=>LS.readRegions(a.name,an)).find(c=>ids.has(String(c.region.id)));
+    },
+    rotation(){try{return((Number(LS.store()?.names?.get(LS.imageName())?.findImageEntity?.(0)?.rotation)||0)%360+360)%360;}catch(e){return 0;}},
+    displayBox(box,rotation){const[x,y,w,h]=box;return rotation===90?[1-y-h,x,h,w]:rotation===180?[1-x-w,1-y-h,w,h]:rotation===270?[y,1-x-w,h,w]:box;},
+    cropStamp(){const c=this.crop();return JSON.stringify([this.rotation(),c?[c.region.id,c.x,c.y,c.w,c.h,c.region.rotation||0]:null]);},
+    projected(source,node) {
+      const crop=this.crop();if(!crop||this.rotation()!==0||Math.abs(crop.region.rotation||0)>.01)return null;
+      // 全景投影不是线性裁切，交给右侧实际画面检测；普通裁切可保留边缘的残缺人头。
+      if(node.closest('[class*="panorama"],[class*="Panorama"]'))return null;
+      const W=node.naturalWidth||node.width,H=node.naturalHeight||node.height,size=LS.imageSize();
+      if(!(W>0&&H>0)||Math.abs((crop.w*size.width/(crop.h*size.height))/(W/H)-1)>.025)return null;
+      return source.map(h=>{const [x,y,w,hg]=h.bbox;return{...h,bbox:[(x*100-crop.x)/crop.w,(y*100-crop.y)/crop.h,w*100/crop.w,hg*100/crop.h],sourceBox:h.bbox};})
+        .filter(h=>h.bbox[0]<1&&h.bbox[1]<1&&h.bbox[0]+h.bbox[2]>0&&h.bbox[1]+h.bbox[3]>0);
+    },
+    visible(heads,kind) {
+      if(STATE.headIncludeMain||!heads.length)return heads;
+      const subjects=LS.subjectEntries().filter(s=>STATE.subjectIds.has(s.id));
+      const mapped=kind==='preview'&&heads.every(h=>h.sourceBox);
+      const source=mapped?(this.entries.get('source')?.heads||heads.map(h=>({...h,bbox:h.sourceBox}))):heads;
+      const primary=new Set(),key=box=>JSON.stringify(box),area=h=>h.bbox[2]*h.bbox[3];
+      if(subjects.length&&(kind==='source'||mapped)){
+        for(const s of subjects){
+          const matches=source.filter(h=>{const [x,y,w,hg]=h.bbox,cx=(x+w/2)*100,cy=(y+hg/2)*100;
+            return cx>=s.x&&cx<=s.x+s.w&&cy>=s.y&&cy<=s.y+s.h*.45;
+          }).sort((a,b)=>area(b)-area(a));
+          if(matches[0])primary.add(key(matches[0].bbox));
+        }
+      }else if(source.length){
+        // 没有主体框或全景投影无法对应时，按最大人头估计主角。
+        primary.add(key(source.reduce((a,b)=>area(a)>=area(b)?a:b).bbox));
+      }
+      return heads.filter(h=>!primary.has(key(mapped?h.sourceBox:h.bbox)));
+    },
+    layout() {
+      if(!STATE.headHints||this.stopped||this.key()!==this.context?.key||LS.annotation()!==this.context?.annotation){this.clear();return;}
+      const active=new Map(this.surfaces().map(s=>[s.kind,s.node]));
+      for(const [kind,entry]of this.entries){
+        const geo=this.geometry(entry.node);
+        if(!geo||active.get(kind)!==entry.node||document.hidden){entry.layer?.remove();entry.layer=null;continue;}
+        let layer=entry.layer;
+        if(!layer){layer=document.createElement('div');layer.className='lsac-head-layer';layer.dataset.headTarget=kind;layer.setAttribute('aria-hidden','true');layer.style.cssText='position:fixed;pointer-events:none;overflow:hidden;z-index:2147481999';document.body.append(layer);entry.layer=layer;}
+        const {full,clip}=geo;Object.assign(layer.style,{left:clip.left+'px',top:clip.top+'px',width:clip.width+'px',height:clip.height+'px'});
+        const rotation=kind==='source'?this.rotation():0;
+        if(rotation%90!==0){layer.remove();entry.layer=null;continue;}
+        const heads=this.visible(entry.heads,kind),signature=JSON.stringify([full,clip,rotation,heads.map(h=>h.bbox)]);
+        if(entry.signature===signature&&layer.childElementCount===heads.length)continue;entry.signature=signature;
+        layer.replaceChildren();
+        for(const h of heads){
+          const [x,y,w,hg]=this.displayBox(h.bbox,rotation),box=document.createElement('div');box.className='lsac-head-box';
+          box.style.cssText='position:absolute;pointer-events:none;box-sizing:border-box;border:2px dashed #23c55e;border-radius:3px;box-shadow:0 0 1px #fff';
+          Object.assign(box.style,{left:full.left-clip.left+full.width*x+'px',top:full.top-clip.top+full.height*y+'px',width:full.width*w+'px',height:full.height*hg+'px'});layer.append(box);
+        }
+      }
+    },
+    async update(force=false) {
+      if(!STATE.headHints||this.stopped||document.hidden)return;
+      const key=this.key(),annotation=LS.annotation();
+      if(!key||!annotation){this.clear();return;}
+      if(key!==this.context?.key||annotation!==this.context?.annotation){this.revision++;this.clear();this.context={key,annotation};}
+      if(force){this.revision++;this.clear();}
+      if(this.pending)return this.pending;
+      const revision=this.revision,valid=()=>STATE.headHints&&!this.stopped&&revision===this.revision&&key===this.key()&&annotation===LS.annotation();
+      const work=(async()=>{
+        const errors=[];let changed=false;
+        for(const target of this.surfaces()){
+          if(!valid())return;
+          let stamp='';
+          try{
+            const pixels=target.kind==='preview'?this.fingerprint(target.node):null;
+            stamp=target.kind==='source'?[target.node.currentSrc||target.node.src,target.node.naturalWidth,target.node.naturalHeight].join('|'):pixels+'|'+this.cropStamp();
+            const failed=this.failures.get(target.kind);
+            if(failed&&failed.stamp===stamp&&Date.now()<failed.retryAt){errors.push(failed.message);continue;}
+            const existing=this.entries.get(target.kind);
+            if(existing?.node===target.node&&existing.stamp===stamp)continue;
+            if(target.kind==='preview'&&existing){existing.layer?.remove();this.entries.delete('preview');}
+            this.note='正在检测人头…';this.sync();
+            let heads=target.kind==='preview'&&this.entries.get('source')?this.projected(this.entries.get('source').heads,target.node):null;
+            if(heads===null||heads===false){
+              let image;
+              try{image=await this.read(target.node);}catch(e){if(target.kind!=='source'||e.name!=='SecurityError')throw e;image=await detectionImage();}
+              if(!valid())return;
+              heads=await HeadDetector.detect(image,note=>{if(valid()){this.note=note;this.sync();}},valid);
+            }
+            if(!valid())return;
+            // 推理期间切换裁切或媒体内容，丢弃结果，下一次轮询重试。
+            if(target.kind==='preview'&&this.fingerprint(target.node)+'|'+this.cropStamp()!==stamp)continue;
+            this.entries.get(target.kind)?.layer?.remove();
+            this.failures.delete(target.kind);
+            this.entries.set(target.kind,{...target,heads,stamp,layer:null});changed=true;this.layout();
+          }catch(e){
+            const message=(target.kind==='preview'?'预览':'原图')+'检测失败：'+(e.name==='SecurityError'?'图片读取受限':e.message);
+            errors.push(message);this.failures.set(target.kind,{stamp,message,retryAt:Date.now()+15000});
+          }
+        }
+        if(valid()){
+          const count=[...this.entries].reduce((n,[kind,e])=>n+this.visible(e.heads,kind).length,0);
+          this.note=errors.length?errors.join('；'):count?`绿虚线提示 · ${STATE.headIncludeMain?'含主角':'旁人人头'}`:'未检测到需要提示的人头';
+          if(!changed)this.layout();this.sync();
+        }
+      })();
+      this.pending=work;try{await work;}finally{if(this.pending===work)this.pending=null;}
+    },
+    watch() {
+      let last=0;
+      const loop=time=>{if(this.stopped)return;if(STATE.headHints&&time-last>=80){last=time;this.layout();}this.raf=requestAnimationFrame(loop);};
+      this.raf=requestAnimationFrame(loop);
+      this.timer=setInterval(()=>{this.update();},700);
+      if(STATE.headHints)this.update();
+    },
+    stop(){this.stopped=true;this.revision++;clearInterval(this.timer);cancelAnimationFrame(this.raf);this.clear();}
+  };
+
+
   /** 将百分比裁剪框转换成目标元素上的屏幕矩形。 */
   function cropRectToTarget(box, rect) {
     return {
@@ -5461,7 +5757,7 @@
     window.__LS_AUTO_COMPOSE__ = {
       panel, run, fillOne, focusNewRegions, doUndo, detectSubjects, SubjectDetector, SubjectPicker, setStrategy, setCollapsed, clearPreview,
       applyPanelSize, refreshCounts, assessCompleteness,
-      LS, STATE, CropZoom, ComposeCore, SceneAnalyze: window.SceneAnalyze,
+      LS, STATE, CropZoom, HeadHints, HeadDetector, ComposeCore, SceneAnalyze: window.SceneAnalyze,
       ASPECT_DEFS, STRATEGIES, cropRectToTarget, previewTargets, contentRect
     };
     info('<span style="color:#57606a">红格=缺的比例，点一下直接补；回车写入、Z 撤销、Esc 清预览。</span>', true);
@@ -5471,11 +5767,13 @@
     }
     watchAnnotation();
     CropZoom.watch();
+    HeadHints.watch();
     setTimeout(()=>SubjectDetector.prime(),250);
     document.addEventListener('click', selectOutlinerSubject, true);
     window.addEventListener('pagehide', clearWrittenHighlights);
     window.addEventListener('pagehide', () => SubjectPicker.stop());
     window.addEventListener('pagehide', () => CropZoom.stop());
+    window.addEventListener('pagehide', () => HeadHints.stop());
   }
 
   /** SPA 内切换任务时，标注会整个换掉 —— 轮询 region 签名，变了就刷新角标 */
