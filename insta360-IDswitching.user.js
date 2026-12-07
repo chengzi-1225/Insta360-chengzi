@@ -2,8 +2,8 @@
 // @name         insta360-IDswitching
 // @namespace    local.ls.toolkit
 // @author       chengzi
-// @version      3.19.1
-// @description  批量常显比例、文本标签与当前任务 ID，支持拖动框选；保留空格视频播放、独立更新快捷键与标签同步开关。
+// @version      3.21.0
+// @description  沿用原版3.19.1布局，自动读取项目标签并逐条切换；字段整组切换可在设置内开启，保留常显与快捷键。
 // @updateURL    https://raw.githubusercontent.com/chengzi-1225/Insta360-chengzi/refs/heads/main/insta360-IDswitching.user.js
 // @downloadURL  https://raw.githubusercontent.com/chengzi-1225/Insta360-chengzi/refs/heads/main/insta360-IDswitching.user.js
 // @match        *://label.insta360.com/*
@@ -265,6 +265,55 @@
   // The native editor owns the history controls; keep its shared history API.
   editing.mount = () => { document.getElementById('__ls_edit_history_controls')?.remove(); };
   // END SHARED EDITOR HISTORY
+
+  // 字段适配只提供配置和匹配规则，界面及显隐仍使用原版模块。
+  const projectFields = (() => {
+    const types = new Set(['labels','rectanglelabels','polygonlabels','ellipselabels','keypointlabels','brushlabels','hypertextlabels','paragraphlabels','timelinelabels']);
+    const list = input => input == null ? [] : typeof input === 'string' ? [input] : typeof input.values === 'function' ? Array.from(input.values()) : typeof input[Symbol.iterator] === 'function' ? Array.from(input) : [];
+    const resultName = r => typeof r.from_name === 'string' ? r.from_name : r.from_name?.name || r.fromName?.name || r.fromName;
+    function resultValues(r) {
+      const value=r.value || {};return list(r.mainValue ?? value[r.type] ?? value.labels ?? value.rectanglelabels ?? value.polygonlabels ?? value.choices).filter(v=>typeof v==='string');
+    }
+    function context() {
+      const ann=editing.annotation();let store=null;
+      for(const key of ['Htx','__lsf','LS','labelStudio','__store','lsf']) {
+        const candidate=window[key];if(candidate?.annotationStore && (candidate.annotationStore.selected || candidate.annotationStore.current)===ann) {store=candidate;break;}
+      }
+      const route=location.pathname.match(/\/projects\/([^/]+)(?:\/|$)/i)?.[1];
+      const model=store?.project?.id ?? store?.projectId ?? store?.project_id ?? store?.task?.project?.id ?? store?.task?.project ?? window.labelStudio?.options?.project?.id;
+      const id=route || (['string','number'].includes(typeof model) ? String(model) : null);
+      const config=[store?.config,store?.labelingConfig,store?.project?.label_config,window.labelStudio?.options?.config].find(v=>typeof v==='string'&&v.includes('<')) || '';
+      return {ann,store,config,key:id ? 'ls_id_fields_v1:'+encodeURIComponent(id) : null,pending:!!(route && ['string','number'].includes(typeof model) && route!==String(model))};
+    }
+    function presets(ctx=context()) {
+      const found=[];
+      if(ctx.config) {
+        const xml=new DOMParser().parseFromString(ctx.config,'text/xml');
+        if(!xml.querySelector('parsererror')) for(const node of xml.querySelectorAll('[name]')) {
+          const type=node.tagName.toLowerCase(),name=node.getAttribute('name'),toName=node.getAttribute('toName') || '';
+          if(!types.has(type) && !(type==='choices'&&node.getAttribute('perRegion')?.toLowerCase()==='true')) continue;
+          for(const child of node.querySelectorAll(type==='choices'?'Choice':'Label')) {
+            const value=child.getAttribute('value');if(value==null) continue;
+            const key='field:'+encodeURIComponent(JSON.stringify([name,type,toName,value]));if(found.some(f=>f.key===key))continue;
+            found.push({type:'field',key,label:child.getAttribute('alias') || value,field:name,fieldLabel:node.getAttribute('alias') || name,controlType:type,toName,value});
+          }
+        }
+      } else {
+        for(const region of editing.regions(ctx.ann)) for(const r of list(region.results)) {
+          const name=resultName(r),type=r.type,toName=r.to_name?.name || r.to_name || '';
+          if(!name || !types.has(type) && type!=='choices')continue;
+          for(const value of resultValues(r)) {const key='field:'+encodeURIComponent(JSON.stringify([name,type,toName,value]));if(!found.some(f=>f.key===key)) found.push({type:'field',key,label:value,field:name,fieldLabel:name,controlType:type,toName,value});}
+        }
+      }
+      const duplicates=new Map();for(const f of found)duplicates.set(f.label,(duplicates.get(f.label)||0)+1);
+      return found.map(f=>({...f,label:duplicates.get(f.label)>1 ? f.fieldLabel+' · '+f.label : f.label}));
+    }
+    function matches(preset,region) {
+      return list(region?.results).some(r=>resultName(r)===preset.field && (!r.type || r.type===preset.controlType) &&
+        (!(r.to_name?.name || r.to_name) || !preset.toName || (r.to_name?.name || r.to_name)===preset.toName) && resultValues(r).includes(preset.value));
+    }
+    return {context,presets,matches};
+  })();
 
   // BEGIN SHARED SELECTED VISIBILITY
   /* ============================================================
@@ -1111,6 +1160,7 @@
 
     function sync() {
       if (running) return;
+      if(projectFields.context().pending) {result='waiting-project';return;}
       if (pinDrag && (!pinDrag.dialog.isConnected || !pinDrag.dialog.open)) cancelPinMarquee();
       const ann = annotation();
       syncPinContext(ann);
@@ -1122,8 +1172,10 @@
       syncSelection(ann, regions);
       // 绘制过程由原生编辑器持有，不改变画框时的可见性或选择。
       if (editing.drawing(ann)) { result = 'drawing'; return; }
+      if(!ann.history || typeof ann.history.freeze!=='function' || typeof ann.history.safeUnfreeze!=='function' || ann.history.isFrozen) {result='waiting-history';return;}
       running = true;
       let skipped = 0;
+      const group = window.__OUTLINER?.groupRule?.();
       try {
         editing.withoutRecording(ann, () => {
         for (const region of regions) {
@@ -1131,7 +1183,7 @@
               region.isDrawing || region.incomplete === true) continue;
           // 过滤关闭时，只打开本次点击的框，保留其他框的原生眼睛状态。
           if (!enabled && !restoreAll && region !== revealedRegion) continue;
-          const hidden = enabled && !isPinned(region) && region !== revealedRegion;
+          const hidden = enabled && !isPinned(region) && (group ? !group(region) : region !== revealedRegion);
           if (region.hidden === hidden) continue;
           if (failed.has(region) || typeof region.hidden !== 'boolean' || typeof region.toggleHidden !== 'function') {
             skipped++;
@@ -1378,16 +1430,22 @@
 
   /* ============================================================
    *  模块 1：Outliner 快捷切换（支持模式切换 + 工具栏切换按钮）
-   *  - S 和按钮只循环 9:16、16:9、1:1、4:3、3:4 五种常用比例
-   *  - 比例各自独立切换，并保留「全部比例·非人物」模式
-   *  - 默认 S 键循环切换模式，可在快捷键设置修改
-   *  - 支持下拉面板多选预设、自定义比例保存及数学等价匹配
+   *  - 自动读取当前项目标签，A/D 默认在预设范围内逐条切换
+   *  - 字段整组切换仅在原快捷键设置的辅助功能中开启
+   *  - S 键和原模式按钮循环预设，单条轨迹覆盖当前任务全部轨迹
+   *  - 保留原下拉多选、框选、自定义比例及文本预设
    *  - 修复：observer 防抖 + 按钮文字比较，避免自触发死循环
    * ============================================================ */
   (function moduleOutliner() {
     const SKIP_HUMAN = true;
     const MODE_BTN_ID = '__outliner_mode_btn';
-    const RATIO_STORAGE_KEY = 'ls_toolkit_outliner_ratios_v1';
+    let fieldContext = projectFields.context();
+    let RATIO_STORAGE_KEY = fieldContext.key ? fieldContext.key + ':presets' : null;
+    function loadGroupSwitching() {
+      try { return !!fieldContext.key && localStorage.getItem(fieldContext.key + ':grouped') === 'true'; }
+      catch (e) { return false; }
+    }
+    let grouped = loadGroupSwitching(), groupSwitchButton = null;
     const RATIO_CONTROLS_ID = '__outliner_ratio_controls';
     const RATIO_ACTIONS_ID = '__outliner_ratio_actions';
     const RATIO_SELECT_ID = '__outliner_ratio_select';
@@ -1437,13 +1495,13 @@
       return { type: 'label', key: `label:${label}`, label };
     }
 
-    const PRESET_RATIOS = ['9:16', '16:9', '1:1', '4:3', '3:4'].map(parseRatio);
+    let PRESET_RATIOS = projectFields.presets(fieldContext);
     const presetKeys = new Set(PRESET_RATIOS.map(ratio => ratio.key));
 
     function loadRatios() {
       const fallback = { custom: [], removed: [], selected: 'all', multiple: [] };
       try {
-        const saved = JSON.parse(localStorage.getItem(RATIO_STORAGE_KEY) || 'null');
+        const saved = JSON.parse(RATIO_STORAGE_KEY && localStorage.getItem(RATIO_STORAGE_KEY) || 'null');
         if (!saved || saved.version !== 1 || !Array.isArray(saved.custom) || saved.custom.length > MAX_CUSTOM_RATIOS) return fallback;
         const removed = Array.isArray(saved.removed) ? [...new Set(saved.removed.filter(key => presetKeys.has(key)))] : [];
         const keys = new Set([...presetKeys].filter(key => !removed.includes(key))), custom = [];
@@ -1454,7 +1512,7 @@
         }
         const multiple = Array.isArray(saved.multiple) ? [...new Set(saved.multiple.filter(key => keys.has(key)))] : [];
         const selected = saved.selected === MULTI_KEY ? (multiple.length > 1 ? MULTI_KEY : multiple[0] || 'all') :
-          saved.selected === 'all' || saved.selected === NONE_KEY || keys.has(saved.selected) ? saved.selected : 'all';
+          saved.selected === 'all' || saved.selected === 'track' || saved.selected === NONE_KEY || keys.has(saved.selected) ? saved.selected : 'all';
         return { custom, removed, selected, multiple };
       } catch (e) { return fallback; }
     }
@@ -1466,13 +1524,15 @@
     function allRatios() { return [...PRESET_RATIOS.filter(ratio => !removedPresetKeys.has(ratio.key)), ...customRatios]; }
     function ratioChoices() { return allRatios().filter(ratio => ratio.type !== 'label'); }
     function ratioLabel(key) {
-      if (key === 'all') return '全部比例';
+      if (key === 'all') return '全部字段';
+      if (key === 'track') return '单条轨迹';
       if (key === NONE_KEY) return '未选择预设';
       if (key === MULTI_KEY) return selectedMultiple.map(value => ratioLabel(value)).join(' + ');
       return (allRatios().find(ratio => ratio.key === key) || {}).label || key;
     }
-    function ratioModeId(key) { return key === 'all' ? 'ratio' : key.startsWith('label:') ? key : `ratio:${key}`; }
+    function ratioModeId(key) { return key === 'all' ? 'ratio' : key === 'track' || key.startsWith('field:') || key.startsWith('label:') ? key : `ratio:${key}`; }
     function persistRatios(custom, selected, removed = removedPresetKeys, multiple = selectedMultiple) {
+      if (!RATIO_STORAGE_KEY) return;
       localStorage.setItem(RATIO_STORAGE_KEY, JSON.stringify({ version: 1, custom: custom.map(ratio =>
         ratio.type === 'label' ? { type: 'label', label: ratio.label } : ratio.label), removed: [...removed], selected, multiple }));
     }
@@ -1516,13 +1576,13 @@
     function updateRatioControls() {
       const select = document.getElementById(RATIO_SELECT_ID);
       if (!select) return;
-      const options = [{ key: 'all', label: '全选' }, ...allRatios()];
+      const options = [{ key: 'all', label: '全选' }, ...allRatios(), {key:'track',label:'单条轨迹'}];
       const signature = JSON.stringify(options);
       if (select.dataset.options !== signature) {
         const nodes = options.map(ratio => {
           const label = document.createElement('label');
           if (ratio.key === 'all') label.className = 'preset-all';
-          else if (ratio.label.length > 12) label.className = 'preset-wide';
+          else if (ratio.key === 'track' || ratio.label.length > 12) label.className = 'preset-wide';
           const input = document.createElement('input'); input.type = 'checkbox'; input.value = ratio.key;
           input.addEventListener('change', () => togglePreset(ratio.key, input.checked));
           const text = document.createElement('span'); text.textContent = ratio.label;
@@ -1534,15 +1594,15 @@
       }
       const active = new Set(checkedPresetKeys()), presets = allRatios();
       for (const input of select.querySelectorAll('input[type=checkbox]')) {
-        const checked = input.value === 'all' ? presets.length > 0 && active.size === presets.length : active.has(input.value);
+        const checked = input.value === 'all' ? currentMode().id !== 'track' && presets.length > 0 && presets.every(p=>active.has(p.key)) : active.has(input.value);
         if (input.checked !== checked) input.checked = checked;
-        const partial = input.value === 'all' && active.size > 0 && active.size < presets.length;
+        const partial = input.value === 'all' && currentMode().id!=='track' && active.size > 0 && active.size < presets.length;
         if (input.indeterminate !== partial) input.indeterminate = partial;
         if (input.parentElement.classList.contains('is-selected') !== checked) input.parentElement.classList.toggle('is-selected', checked);
       }
       const remove = document.getElementById(RATIO_DELETE_ID);
       if (remove) {
-        const disabled = selectedRatio === 'all' || selectedRatio === MULTI_KEY || selectedRatio === NONE_KEY;
+        const disabled = selectedRatio === 'all' || selectedRatio === 'track' || selectedRatio === MULTI_KEY || selectedRatio === NONE_KEY;
         if (remove.disabled !== disabled) remove.disabled = disabled;
         const opacity = disabled ? '0.45' : '1', cursor = disabled ? 'default' : 'pointer';
         if (remove.style.opacity !== opacity) remove.style.opacity = opacity;
@@ -1624,11 +1684,12 @@
     function checkedPresetKeys() {
       const key = currentMode().ratioKey;
       if (!key || key === NONE_KEY) return [];
-      if (key === 'all') return ratioChoices().map(ratio => ratio.key);
+      if (key === 'all') return allRatios().map(ratio => ratio.key);
       return key === MULTI_KEY ? [...selectedMultiple] : [key];
     }
 
     function presetSummary() {
+      if (currentMode().id === 'track') return '单条轨迹';
       const keys = checkedPresetKeys(), presets = allRatios();
       if (presets.length && keys.length === presets.length) return '全选';
       return keys.length > 1 ? `${keys.length} 项` : keys.length ? ratioLabel(keys[0]) : '未选择';
@@ -1640,6 +1701,7 @@
       return commitRatios(customRatios, selection, true, removedPresetKeys, ordered);
     }
     function togglePreset(key, checked) {
+      if (key === 'track') {setMode(checked ? 'track' : 'ratio');return;}
       const keys = new Set(checkedPresetKeys());
       if (key === 'all') {
         keys.clear();
@@ -1650,7 +1712,7 @@
 
     function installPresetMarquee(select) {
       let gesture = null, rectangle = null, suppressClick = false;
-      const options = () => Array.from(select.querySelectorAll('label:not(.preset-all)'));
+      const options = () => Array.from(select.querySelectorAll('label:not(.preset-all)')).filter(label=>label.querySelector('input').value!=='track');
       function clean() {
         if (gesture) { try { select.releasePointerCapture(gesture.id); } catch (e) {} }
         gesture = null;
@@ -1739,39 +1801,39 @@
     function buildModes() {
       const presets = allRatios();
       const multiplePresets = presets.filter(preset => selectedMultiple.includes(preset.key));
-      const ratioMode = (key, label) => ({ id: ratioModeId(key), label: `${label}·非人物`, ratioKey: key,
-        match: item => !(SKIP_HUMAN && isHuman(item)) && isRatio(item, key) });
+      const itemRegion = item => {let fiber=getReactFiber(item);for(let n=0;fiber&&n<40;n++,fiber=fiber.return)if(fiber.memoizedProps?.item)return fiber.memoizedProps.item;return null;};
+      const matchPreset = (preset,region,item) => preset.type === 'field' ? projectFields.matches(preset,region) : preset.type === 'label' ?
+        item ? matchesNamedLabel(item,preset.label) : Array.from(region?.labels || []).includes(preset.label) : item ? isRatio(item,preset.key) : Array.from(region?.labels || []).some(v=>parseRatio(v)?.key===preset.key);
+      const group = (key,label,presets) => ({id:ratioModeId(key),label,ratioKey:key,
+        match:item=>presets.some(p=>matchPreset(p,itemRegion(item),item)),
+        matchRegion:region=>presets.some(p=>matchPreset(p,region,null))});
       return [
-        ...presets.map(ratio => ratio.type === 'label' ? {
-          id: ratio.key, label: ratio.label, ratioKey: ratio.key, namedLabel: ratio.label,
-          match: item => !!item && matchesNamedLabel(item, ratio.label),
-        } : ratioMode(ratio.key, ratio.label)),
-        ...(selectedMultiple.length > 1 ? [{ id: ratioModeId(MULTI_KEY), label: ratioLabel(MULTI_KEY),
-          ratioKey: MULTI_KEY, match: item => multiplePresets.some(preset => preset.type === 'label' ?
-            matchesNamedLabel(item, preset.label) : !(SKIP_HUMAN && isHuman(item)) && isRatio(item, preset.key)) }] : []),
-        ratioMode('all', '全部比例'),
-        { id: ratioModeId(NONE_KEY), label: '未选择预设', ratioKey: NONE_KEY, match: () => false },
+        ...presets.map(p=>({...group(p.key,p.label,[p]),field:p.field,value:p.value})),
+        ...(selectedMultiple.length > 1 ? [group(MULTI_KEY,ratioLabel(MULTI_KEY),multiplePresets)] : []),
+        {id:'ratio',label:'全部字段',ratioKey:'all',match:()=>true,matchRegion:()=>true},
+        {id:ratioModeId(NONE_KEY),label:'未选择预设',ratioKey:NONE_KEY,match:()=>false,matchRegion:()=>false},
+        {id:'track',label:'单条轨迹',ratioKey:'track',match:()=>true},
       ];
     }
     let MODES = buildModes();
 
     // —— 模式持久化 ——
-    const STORAGE_KEY = 'ls_toolkit_outliner_mode';
+    let STORAGE_KEY = fieldContext.key ? fieldContext.key + ':mode' : null;
     function loadSavedMode() {
       try {
-        const saved = localStorage.getItem(STORAGE_KEY);
+        const saved = STORAGE_KEY && localStorage.getItem(STORAGE_KEY);
         if (saved) {
           const i = MODES.findIndex(m => m.id === saved);
           if (i >= 0) return i;
           if (saved.startsWith('ratio:')) return MODES.findIndex(m => m.id === 'ratio');
         }
       } catch (e) {}
-      return 0; // 无保存或旧不可用模式时默认第一个常用比例。
+      return MODES.findIndex(m=>m.id==='ratio');
     }
     function saveMode(m) {
       if (m.ratioKey) selectedRatio = m.ratioKey;
       try {
-        localStorage.setItem(STORAGE_KEY, m.id);
+        if(STORAGE_KEY)localStorage.setItem(STORAGE_KEY, m.id);
         persistRatios(customRatios, selectedRatio);
       } catch (e) {}
     }
@@ -1779,11 +1841,27 @@
     if (MODES[modeIndex].ratioKey) selectedRatio = MODES[modeIndex].ratioKey;
 
     function currentMode() { return MODES[modeIndex]; }
+    function syncFields() {
+      const next=projectFields.context();if(next.pending)return false;
+      if(next.config && next.key===fieldContext.key && next.config===fieldContext.config) {fieldContext=next;return true;}
+      const presets=projectFields.presets(next);
+      const changedProject=next.key!==fieldContext.key;
+      if(changedProject || JSON.stringify(presets)!==JSON.stringify(PRESET_RATIOS)) {
+        const previous=currentMode()?.id;PRESET_RATIOS=presets;presetKeys.clear();presets.forEach(p=>presetKeys.add(p.key));
+        fieldContext=next;RATIO_STORAGE_KEY=next.key ? next.key+':presets' : null;STORAGE_KEY=next.key ? next.key+':mode' : null;
+        if(changedProject) {const saved=loadRatios();customRatios=saved.custom;selectedRatio=saved.selected;selectedMultiple=saved.multiple;removedPresetKeys=new Set(saved.removed);grouped=loadGroupSwitching();}
+        MODES=buildModes();modeIndex=changedProject ? loadSavedMode() : MODES.findIndex(m=>m.id===previous);
+        if(modeIndex<0)modeIndex=MODES.findIndex(m=>m.id==='ratio');
+        selectedRatio=currentMode().ratioKey;navigationAnchor=null;refreshGroupSwitchButton();
+      } else fieldContext=next;
+      return true;
+    }
     function matchMode(item) { return !!item && !!currentMode().match(item); }
 
     function getAvail() { return getAll().filter(matchMode); }
     function navigationBusy() {
-      return editing.drawing() || !!window.__CLEAR_TAGS?.isRunning() || !!window.__REGION_DELETE?.isRunning();
+      const history=editing.annotation()?.history;
+      return !syncFields() || !history || typeof history.freeze!=='function' || typeof history.safeUnfreeze!=='function' || !!history.isFrozen || editing.drawing() || !!window.__CLEAR_TAGS?.isRunning() || !!window.__REGION_DELETE?.isRunning();
     }
 
     function itemIdentity(item) {
@@ -1831,6 +1909,7 @@
 
     function navigate(direction) {
       if (navigationBusy()) return;
+      if(grouped && currentMode().id!=='track') {switchMode(direction,false);return;}
       const av = getAvail();
       syncManual(av);
       if (!av.length) return;
@@ -1849,6 +1928,7 @@
       target = target || av[direction < 0 ? av.length - 1 : 0];
       rememberNavigation(target, av);
       activate(target, direction < 0 ? '↑' : '↓');
+      window.__SELECTED_VISIBILITY?.refresh();
     }
 
     function next() { navigate(1); }
@@ -1856,6 +1936,7 @@
 
     /* ---- 同步工具栏按钮显示：先比较再写，避免触发 observer 死循环 ---- */
     function updateModeButton() {
+      syncFields();
       updateRatioControls();
       const btn = document.getElementById(MODE_BTN_ID);
       if (!btn) return;
@@ -1864,15 +1945,17 @@
       const text = summary === '全选' ? '全选' : `${summary} · ${av.length} 个框`;
       if (btn.textContent !== text) btn.textContent = text;
       const shortcut = window.__LS_SHORTCUTS ? window.__LS_SHORTCUTS.hint('mode') : 'S';
-      const title = `当前预设：${summary} · ${av.length} 个框\n点击切换${shortcut ? `（也可按 ${shortcut}）` : '（未绑定快捷键）'}`;
+      const navigation = grouped && currentMode().id !== 'track' ? 'A/D 切换字段整组' : 'A/D 逐条切换当前预设内的标签';
+      const title = `当前预设：${summary} · ${av.length} 个框\n${navigation}；“单条轨迹”遍历当前任务全部轨迹。\n点击切换${shortcut ? `（也可按 ${shortcut}）` : '（未绑定快捷键）'}`;
       if (btn.title !== title) btn.title = title;
     }
 
-    function switchMode(step) {
+    function switchMode(step,includeTrack=true) {
+      if(navigationBusy())return currentMode();
       const dir = (typeof step === 'number') ? step : 1;
-      const cycle = PRESET_RATIOS.map(ratio => MODES.findIndex(mode => mode.ratioKey === ratio.key)).filter(index => index >= 0);
+      const cycle = [...allRatios().map(r=>r.key),...(includeTrack?['track']:[])].map(key=>MODES.findIndex(m=>m.ratioKey===key)).filter(index=>index>=0);
       if (!cycle.length) {
-        showToast('当前没有常用比例预设，请从“新增”添加 9:16、16:9、1:1、4:3 或 3:4。', 2200);
+        showToast('当前项目没有可切换的标签预设，可从“新增”添加比例或标签名称。', 2200);
         return currentMode();
       }
       const index = cycle.indexOf(modeIndex);
@@ -1885,11 +1968,12 @@
       const av = getAvail();
       showToast(`切换 ID 模式：${presetSummary()}（${av.length} 项）`, 1600);
       updateModeButton();
-      if (currentMode().namedLabel) next();
+      applyModeVisibility();
       return currentMode();
     }
 
     function setMode(idOrLabel) {
+      if(navigationBusy())return currentMode().id;
       const requested = idOrLabel === '比例·非人物' ? 'ratio' : idOrLabel;
       const i = MODES.findIndex(m => m.id === requested || m.label === requested);
       if (i < 0) { showToast(`未知模式：${idOrLabel}`, 1500); return currentMode().id; }
@@ -1901,7 +1985,47 @@
       const av = getAvail();
       showToast(`切换 ID 模式：${presetSummary()}（${av.length} 项）`, 1600);
       updateModeButton();
+      applyModeVisibility();
       return currentMode().id;
+    }
+
+    function applyModeVisibility() {
+      if (!grouped || currentMode().id === 'track') {
+        const available = getAvail(), active = syncManual(available), target = active || available[0];
+        if (target) { rememberNavigation(target, available); activate(target); }
+      }
+      window.__SELECTED_VISIBILITY?.refresh();
+    }
+
+    function refreshGroupSwitchButton() {
+      if (!groupSwitchButton) return;
+      groupSwitchButton.textContent = `字段整组：${grouped ? '开' : '关'}`;
+      groupSwitchButton.setAttribute('aria-pressed', String(grouped));
+      groupSwitchButton.style.background = grouped ? '#edf5ff' : '#fff';
+      groupSwitchButton.style.color = grouped ? '#287bd6' : '#64748b';
+    }
+
+    function setGroupSwitching(value) {
+      if (navigationBusy()) { showToast('请完成当前绘制或操作后再切换', 1800); return grouped; }
+      const next = !!value;
+      try { if (fieldContext.key) localStorage.setItem(fieldContext.key + ':grouped', String(next)); }
+      catch (e) { showToast('字段整组设置保存失败，请检查站点存储权限', 2000); return grouped; }
+      grouped = next;
+      refreshGroupSwitchButton(); updateModeButton(); applyModeVisibility();
+      showToast(grouped ? '字段整组切换已开启' : '已恢复逐条标签切换', 1500);
+      return grouped;
+    }
+
+    function createGroupSwitchButton() {
+      if (!groupSwitchButton) {
+        groupSwitchButton = document.createElement('button'); groupSwitchButton.type = 'button';
+        groupSwitchButton.id = '__field_group_switch_btn';
+        groupSwitchButton.setAttribute('aria-label', '字段整组切换开关');
+        groupSwitchButton.style.cssText = 'height:34px;min-width:112px;padding:0 12px;border:1px solid #c9d9ee;border-radius:6px;cursor:pointer;font:inherit;white-space:nowrap';
+        groupSwitchButton.addEventListener('click', () => setGroupSwitching(!grouped));
+      }
+      syncFields(); refreshGroupSwitchButton();
+      return groupSwitchButton;
     }
 
     function ratioFeedback(message, error) {
@@ -1915,7 +2039,7 @@
       const ratioKeys = new Set(available.map(ratio => ratio.key));
       const nextMultiple = [...new Set(multiple.filter(value => ratioKeys.has(value)))];
       if (key === MULTI_KEY && nextMultiple.length < 2) key = nextMultiple[0] || 'all';
-      if (key !== 'all' && key !== MULTI_KEY && key !== NONE_KEY && !available.some(ratio => ratio.key === key)) return false;
+      if (key !== 'all' && key !== 'track' && key !== MULTI_KEY && key !== NONE_KEY && !available.some(ratio => ratio.key === key)) return false;
       try { persistRatios(custom, key, removed, nextMultiple); }
       catch (error) {
         ratioFeedback('预设设置保存失败，请检查此站点的存储权限。当前设置未更改。', true);
@@ -1930,7 +2054,6 @@
       modeIndex = Math.max(0, MODES.findIndex(mode => mode.id === nextMode));
       if (!MODES.some(mode => mode.id === nextMode)) modeIndex = MODES.findIndex(mode => mode.id === 'ratio');
       setMode(currentMode().id);
-      if (activate && currentMode().namedLabel) next();
       refreshRatioList();
       return true;
     }
@@ -2268,7 +2391,16 @@
     else document.addEventListener('DOMContentLoaded', boot);
 
     window.__OUTLINER = {
-      modes: () => MODES.map(m => ({ id: m.id, label: m.label })),
+      modes: () => {syncFields();return MODES.map(m => ({ id: m.id, label: m.label,field:m.field,value:m.value }));},
+      groupRule: () => {
+        if (!syncFields() || currentMode().id === 'track') return null;
+        const match = currentMode().matchRegion;
+        // 空预设没有当前条，避免残留上一个预设的标注；常显规则仍独立生效。
+        return grouped || !editing.regions(editing.annotation()).some(match) ? match : null;
+      },
+      groupSwitching: () => {syncFields();return grouped;},
+      setGroupSwitching,
+      createGroupSwitchButton,
       mode: () => currentMode().id,
       setMode,
       toggle: () => switchMode(1).id,
@@ -2286,7 +2418,8 @@
       resetSavedMode: () => { try { localStorage.removeItem(STORAGE_KEY); showToast('已清除已保存的模式，刷新后恢复默认', 2000); } catch (e) {} },
     };
 
-    console.log(`[Outliner] 模式切换已就绪：工具栏按钮及可自定义快捷键；当前模式：${currentMode().label}（已持久化）`);
+    setInterval(updateModeButton,700);
+    console.log(`[Outliner] 原版布局字段切换已就绪；当前模式：${currentMode().label}`);
   })();
 
   /* ============================================================
@@ -4099,6 +4232,13 @@
       if (angleButton) featureRow.append(featureDescription, angleButton);
       else featureRow.append(featureDescription);
       featureSection.append(featureHeading, featureRow);
+      const groupRow = document.createElement('div'); groupRow.className = 'shortcut-feature-row';
+      const groupDescription = document.createElement('div'); groupDescription.className = 'shortcut-feature-description';
+      const groupName = document.createElement('strong'); groupName.textContent = '字段整组切换';
+      const groupHelp = document.createElement('small'); groupHelp.textContent = '默认关闭，A/D 逐条切换标签。开启后按字段整组显示和切换；按项目自动保存，即时生效。';
+      groupDescription.append(groupName, groupHelp);
+      groupRow.append(groupDescription, window.__OUTLINER.createGroupSwitchButton());
+      featureSection.appendChild(groupRow);
       const pageSection = document.createElement('details'); pageSection.className = 'shortcut-section shortcut-page-section';
       const pageHeading = document.createElement('summary'); pageHeading.className = 'shortcut-page-summary';
       const pageTitle = document.createElement('span'); pageTitle.className = 'shortcut-page-title'; pageTitle.textContent = '页面按钮与标签';
@@ -4142,6 +4282,7 @@
       previousFocus = document.activeElement;
       dialog.querySelector('.shortcut-page-section').open = false;
       window.__ANGLE_INHERIT?.refreshToggleButton?.();
+      window.__OUTLINER.createGroupSwitchButton();
       draft = bindings(); searchInput.value = ''; scanPage(); refreshFields(); dialog.showModal();
       dialog.querySelector('.shortcut-body').scrollTop = 0;
     }

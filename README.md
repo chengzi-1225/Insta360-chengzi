@@ -3,15 +3,17 @@
 涉及多个场景整合
 
 <!-- id-switching:start -->
-## ID 切换 v3.19.1
+## ID 切换 v3.21.0
 
-[安装 / 更新](https://raw.githubusercontent.com/chengzi-1225/Insta360-chengzi/main/insta360-IDswitching.user.js) · [使用说明](docs/id-switching.md) · [常显与框选演示（下载后打开）](docs/demos/insta360-always-visible.html) · [视频演示（下载后打开）](docs/demos/insta360-id-switch.html) · [TXT 备份](docs/downloads/insta360-IDswitching-3.19.1.txt)
+[安装 / 更新](https://raw.githubusercontent.com/chengzi-1225/Insta360-chengzi/main/insta360-IDswitching.user.js) · [使用说明](docs/id-switching.md) · [TXT 备份](docs/downloads/insta360-IDswitching-3.21.0.txt)
 
-新增 **常显设置**：可多选比例、具体 ID，并添加“主体”“杂物”等文本标签。文本支持“完整标签”与“包含文字”匹配，比例和文本刷新后保留；具体 ID 只用于当前任务。
+沿用 insta360-IDswitching 原版排版，自动读取当前项目的标签。默认逐条切换：在“预设”选择主体、杂物等标签，A / D 在所选范围内逐条切换，每次显示当前条及常显内容；S 或原切换按钮切换标签预设。“单条轨迹”遍历当前任务全部轨迹。
 
-三类列表均支持鼠标拖动框选。从未勾选项开始批量勾选，从已勾选项开始批量取消；Alt 拖动强制取消，Esc 取消本次拖动。保留人物-1、人物-2默认常显、当前框显示和搜索后批量选择。
+**字段整组切换**放在“快捷键设置 → 辅助功能”，默认关闭。开启后按字段整组显示、A / D 切换字段组；关闭后恢复逐条。开关即时生效、按项目保存。同名标签按所属字段分别匹配，空任务仍列出项目配置中的标签。
 
-保留空格播放暂停视频、A / D 导航、S 循环比例、独立的数值与任务更新快捷键、标签同步开关（默认关闭）和原生删框撤回。已通过语法及 Chrome 浏览器检查；演示内嵌当前脚本，使用本地示例。实际业务页面尚未登录验证。
+保留常显比例、文本与当前任务 ID、拖动框选、原生删框撤回、播放 / 更新快捷键和标签同步。固定安装及自动更新地址保持不变；曾安装独立字段测试版的用户，请先停用测试版再更新正式版。
+
+7 项脚本测试和 12 项真实 Label Studio 本地页面检查通过，覆盖原版布局、逐条 / 整组切换、项目隔离、刷新保存、空任务和原生历史。实际业务平台尚未登录验证。
 <!-- id-switching:end -->
 
 ## 审核与评论帧工具箱 1.0.8
