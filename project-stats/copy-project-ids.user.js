@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Insta360 项目 ID 一键复制
 // @namespace    local.insta360.project-ids
-// @version      2.2.0
+// @version      2.2.1
 // @description  统计数据统一入口：项目ID、进度、周报看板、历史通过率和合并评论。
 // @match        https://label.insta360.com/*
 // @homepageURL  https://github.com/chengzi-1225/Insta360-chengzi
@@ -17,7 +17,7 @@
 (function () {
 'use strict';
 if (window.top !== window.self || document.documentElement.hasAttribute('data-i360-stats-loaded')) return;
-document.documentElement.setAttribute('data-i360-stats-loaded', '2.2.0');
+document.documentElement.setAttribute('data-i360-stats-loaded', '2.2.1');
 const Core = (() => {
 const DEFAULT_ORIGIN = 'https://label.insta360.com';
 const FIELD_NAMES = ['url', 'reviewer', 'annotator', 'result', 'reason', 'comment', 'ratio', 'image', 'attachment'];
@@ -2039,7 +2039,9 @@ function mountWeeklyBoard(container, callbacks) {
     <details data-week-groups class="week-group-editor" hidden><summary>项目合并 <span data-week-group-count></span></summary>
       <p class="week-help">选择两个以上项目包并命名，其余包继续单独统计。合并项保存后下周继续使用，可修改或拆开；人力由你填写。</p>
       <div class="week-group-fields"><label>编辑合并项<select data-week-group-select data-week-group-control aria-label="编辑合并项"></select></label><label>合并名称<input data-week-group-name data-week-group-control maxlength="200" placeholder="例如：城市街拍" aria-label="合并名称"></label></div>
-      <div data-week-group-members class="week-group-members" role="group" aria-label="选择合并的项目包"></div>
+      <div class="week-group-search"><input type="search" data-week-group-search data-week-group-control placeholder="搜索项目名称或 ID" aria-label="搜索合并项目包" autocomplete="off"><button type="button" data-week-group-clear data-week-group-control>清除搜索</button></div>
+      <div class="week-group-selection"><span data-week-group-selection role="status" aria-live="polite"></span><div><button type="button" data-week-group-check data-week-group-control>全选当前结果</button><button type="button" data-week-group-uncheck data-week-group-control>取消当前结果</button></div></div>
+      <div data-week-group-members class="week-group-members" role="group" aria-label="选择合并的项目包"></div><p data-week-group-no-results class="week-help" hidden>没有匹配的项目包，请更换名称或 ID 搜索。</p>
       <div class="week-group-buttons"><button type="button" data-week-group-save data-week-group-control>保存合并项</button><button type="button" data-week-group-remove data-week-group-control>拆开为单独项目</button></div>
     </details>
     <div class="week-table-wrap"><table class="week-table"><thead><tr>${['作业项目','业务方','标注人力','数据总量','已标注数量','标注进度','天人效率','预计交付时间','备注','本周新增数量','状态'].map(h=>`<th>${h}</th>`).join('')}</tr></thead><tbody data-week-board-body></tbody></table></div>
@@ -2061,6 +2063,23 @@ function mountWeeklyBoard(container, callbacks) {
     for (const control of container.querySelectorAll('[data-week-group-control]')) control.disabled = busy || !record || week!==currentWeek();
     for (const input of container.querySelectorAll('[data-week-group-member]')) input.disabled = busy || !record || week!==currentWeek() || input.dataset.occupied==='true';
     $('[data-week-group-remove]').disabled = busy || !record || week!==currentWeek() || !editingGroup;
+    updateGroupPicker();
+  }
+  function updateGroupPicker() {
+    const query=$('[data-week-group-search]').value.trim().toLocaleLowerCase();
+    const inputs=[...container.querySelectorAll('[data-week-group-member]')];
+    for(const input of inputs)input.parentElement.hidden=!input.parentElement.dataset.search.includes(query);
+    const visible=inputs.filter(input=>!input.parentElement.hidden), available=visible.filter(input=>!input.disabled);
+    $('[data-week-group-selection]').textContent=`已选 ${inputs.filter(input=>input.checked).length} 个 · 显示 ${visible.length} / ${inputs.length} 个`;
+    $('[data-week-group-no-results]').hidden=visible.length>0 || !record;
+    $('[data-week-group-check]').disabled=!available.some(input=>!input.checked);
+    $('[data-week-group-uncheck]').disabled=!available.some(input=>input.checked);
+    $('[data-week-group-clear]').disabled=$('[data-week-group-search]').disabled || !$('[data-week-group-search]').value;
+  }
+  function selectGroupResults(checked) {
+    if(!record||controller||externalBusy||week!==currentWeek())return;
+    for(const input of container.querySelectorAll('[data-week-group-member]'))if(!input.disabled&&!input.parentElement.hidden)input.checked=checked;
+    updateGroupPicker();
   }
   function renderGroups() {
     const groups=record?.groups || [], select=$('[data-week-group-select]');
@@ -2081,7 +2100,8 @@ function mountWeeklyBoard(container, callbacks) {
       const other=groups.find(group=>group.id!==editingGroup && group.members.includes(row.id));
       const label=document.createElement('label'),checkbox=document.createElement('input'),text=document.createElement('span');
       checkbox.type='checkbox';checkbox.dataset.weekGroupMember=row.id;checkbox.dataset.occupied=String(!!other);checkbox.checked=!!current?.members.includes(row.id);
-      text.textContent=`${row.name} · ID ${row.id}${other?` · 已归入「${other.name}」`:''}`;label.append(checkbox,text);members.append(label);
+      label.dataset.search=`${row.name} ${row.id}`.toLocaleLowerCase();label.dataset.occupied=String(!!other);
+      text.textContent=`${row.name} · ID ${row.id}${other?` · 已归入「${other.name}」`:''}`;label.title=text.textContent;label.append(checkbox,text);members.append(label);
     }
     actions();
   }
@@ -2190,6 +2210,11 @@ function mountWeeklyBoard(container, callbacks) {
   }
   $('[data-week-select]').addEventListener('change',event=>{week=event.target.value;warning='';editingGroup='';record=savedForWeek();render();});
   $('[data-week-group-select]').addEventListener('change',event=>{editingGroup=event.target.value;renderGroups();});
+  $('[data-week-group-search]').addEventListener('input',()=>{updateGroupPicker();$('[data-week-group-members]').scrollTop=0;});
+  $('[data-week-group-clear]').addEventListener('click',()=>{$('[data-week-group-search]').value='';updateGroupPicker();$('[data-week-group-members]').scrollTop=0;$('[data-week-group-search]').focus();});
+  $('[data-week-group-members]').addEventListener('change',updateGroupPicker);
+  $('[data-week-group-check]').addEventListener('click',()=>selectGroupResults(true));
+  $('[data-week-group-uncheck]').addEventListener('click',()=>selectGroupResults(false));
   $('[data-week-group-save]').addEventListener('click',saveGroup);
   $('[data-week-group-remove]').addEventListener('click',removeGroup);
   container.addEventListener('change',event=>{
@@ -3133,9 +3158,20 @@ function mountWeeklyBoard(container, callbacks) {
         #${PANEL_ID} .week-group-fields{display:flex;flex-wrap:wrap;gap:10px;margin:10px 0}
         #${PANEL_ID} .week-group-fields label{display:flex;flex-direction:column;gap:5px;flex:1;min-width:180px;font-size:12px}
         #${PANEL_ID} .week-group-fields select,#${PANEL_ID} .week-group-fields input{box-sizing:border-box;width:100%;font:inherit;padding:7px;border:1px solid #cbd5e1;border-radius:5px;background:#fff;color:#334155}
-        #${PANEL_ID} .week-group-members{max-height:190px;overflow:auto;display:grid;gap:4px;margin:8px 0}
-        #${PANEL_ID} .week-group-members label{display:flex;align-items:flex-start;gap:7px;padding:5px;font-size:12px;overflow-wrap:anywhere}
-        #${PANEL_ID} .week-group-members input{flex:none;margin:3px 0 0;accent-color:#2563eb}
+        #${PANEL_ID} .week-group-search{display:flex;gap:7px;margin:8px 0}
+        #${PANEL_ID} .week-group-search input{flex:1;min-width:0;box-sizing:border-box;font:inherit;font-size:12px;padding:7px 9px;border:1px solid #cbd5e1;border-radius:5px;background:#fff;color:#334155}
+        #${PANEL_ID} .week-group-selection{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px;font-size:12px;color:#64748b}
+        #${PANEL_ID} .week-group-selection>div{display:flex;flex-wrap:wrap;gap:6px}
+        #${PANEL_ID} .week-group-search button,#${PANEL_ID} .week-group-selection button{flex:none;font-size:12px;padding:5px 8px}
+        #${PANEL_ID} .week-group-members{max-height:160px;overflow:auto;overscroll-behavior:contain;display:grid;gap:2px;margin:7px 0;border:1px solid #e2e8f0;border-radius:5px;background:#fff;scrollbar-gutter:stable}
+        #${PANEL_ID} .week-group-members:empty{display:none}
+        #${PANEL_ID} .week-group-members label{display:flex;align-items:center;gap:7px;min-width:0;padding:5px 7px;font-size:12px;line-height:20px;cursor:pointer}
+        #${PANEL_ID} .week-group-members label:hover{background:#f1f5f9}
+        #${PANEL_ID} .week-group-members label:has(input:checked){background:#eff6ff;color:#1d4ed8}
+        #${PANEL_ID} .week-group-members label:focus-within{outline:2px solid #93c5fd;outline-offset:-2px}
+        #${PANEL_ID} .week-group-members label[data-occupied="true"]{color:#94a3b8;cursor:default}
+        #${PANEL_ID} .week-group-members label span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+        #${PANEL_ID} .week-group-members input{flex:none;margin:0;accent-color:#2563eb}
         #${PANEL_ID} .week-group-buttons{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
         #${PANEL_ID} [data-week-group-save]{background:#2563eb;border-color:#2563eb;color:white}
         #${PANEL_ID} [data-week-group-detail]{font-size:11px;font-weight:400;margin-top:6px}
