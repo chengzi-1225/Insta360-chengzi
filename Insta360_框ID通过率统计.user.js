@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Insta360 框ID通过率统计
 // @namespace    local.insta360.region-pass-rate
-// @version      1.6.0
+// @version      1.7.0
 // @description  统计数据统一入口：项目ID、进度、周报看板、历史通过率和合并评论。
 // @match        https://label.insta360.com/*
 // @homepageURL  https://github.com/chengzi-1225/Insta360-chengzi
@@ -17,7 +17,7 @@
 (function () {
 'use strict';
 if (window.top !== window.self || document.documentElement.hasAttribute('data-i360-stats-loaded')) return;
-document.documentElement.setAttribute('data-i360-stats-loaded', '2.1.0');
+document.documentElement.setAttribute('data-i360-stats-loaded', '2.2.0');
 const Core = (() => {
 const DEFAULT_ORIGIN = 'https://label.insta360.com';
 const FIELD_NAMES = ['url', 'reviewer', 'annotator', 'result', 'reason', 'comment', 'ratio', 'image', 'attachment'];
@@ -1862,6 +1862,70 @@ function mountReviewTools(container, callbacks = {}) {
 }
 
 const Weekly = (() => {
+const groupFields = ['business', 'staff', 'efficiency', 'delivery', 'notes'];
+const groupId = value => typeof value === 'string' && /^group-[a-zA-Z0-9_-]+$/.test(value);
+const memberId = value => typeof value === 'string' && /^[1-9]\d*$/.test(value);
+
+function validWeeklyGroups(value) {
+  if (!Array.isArray(value)) return [];
+  const ids = new Set(), members = new Set(), names = new Set();
+  for (const group of value) {
+    if (!groupId(group?.id) || ids.has(group.id) || typeof group.name !== 'string' || !group.name.trim() || group.name.length > 200 || names.has(group.name.trim())
+        || !Array.isArray(group.members) || group.members.length < 2 || group.members.some(id => !memberId(id) || members.has(id))
+        || new Set(group.members).size !== group.members.length || !groupFields.every(key => group[key] == null || typeof group[key] === 'string')) return [];
+    ids.add(group.id);names.add(group.name.trim());for (const id of group.members) members.add(id);
+  }
+  return value;
+}
+
+function weeklyGroupsFor(boards, workspace, week) {
+  const saved = boards.filter(b => b.workspace === workspace && b.week <= week && Array.isArray(b.groups) && validWeeklyGroups(b.groups).length === b.groups.length)
+    .sort((a,b) => b.week.localeCompare(a.week) || b.collectedAt.localeCompare(a.collectedAt))[0];
+  return (saved?.groups || []).map(group => ({...group, members:[...group.members]}));
+}
+
+function setWeeklyGroup(board, candidate) {
+  if (!groupId(candidate?.id)) throw new Error('合并项目编号无效');
+  const name = typeof candidate.name === 'string' ? candidate.name.trim() : '';
+  if (!name || name.length > 200) throw new Error('请填写 1 至 200 字的合并名称');
+  const members = candidate.members;
+  if (!Array.isArray(members) || members.length < 2 || new Set(members).size !== members.length || members.some(id => !memberId(id))) throw new Error('请选择至少两个不同项目包，成员不能重复');
+  const groups = validWeeklyGroups(board.groups || []), existing = groups.find(g => g.id === candidate.id);
+  const available = new Set(board.rows.map(row => row.id));
+  if (members.some(id => !available.has(id) && !existing?.members.includes(id))) throw new Error('只能合并本周已读取的项目包');
+  if (groups.some(g => g.id !== candidate.id && g.name.trim() === name)) throw new Error('合并名称已使用，请换一个名称');
+  if (groups.some(g => g.id !== candidate.id && g.members.some(id => members.includes(id)))) throw new Error('有项目包已属于其他合并项，请先修改或拆开原合并项');
+  const rows = board.rows.filter(row => members.includes(row.id));
+  const metadata = Object.fromEntries(groupFields.map(key => {
+    const common = !['staff','efficiency'].includes(key) && rows.length === members.length && rows.every(row => row[key] === rows[0]?.[key]) ? rows[0]?.[key] || '' : '';
+    return [key,existing?.[key] ?? common];
+  }));
+  const group = {id:candidate.id,name,members:[...members],...metadata};
+  const result = {...board,groups:existing ? groups.map(g => g.id === group.id ? group : g) : [...groups,group]};
+  weeklyDisplayRows(result);
+  return result;
+}
+
+function removeWeeklyGroup(board, id) {
+  return {...board,groups:validWeeklyGroups(board.groups || []).filter(group => group.id !== id)};
+}
+
+function weeklyDisplayRows(board) {
+  const groups = validWeeklyGroups(board.groups || []), memberships = new Map(groups.flatMap(g => g.members.map(id => [id,g]))), seen = new Set(), result = [];
+  const add = values => { const sum = values.reduce((a,b) => a+b,0);if (!Number.isSafeInteger(sum)) throw new Error('合并数量超出可准确统计的范围');return sum; };
+  for (const row of board.rows) {
+    const group = memberships.get(row.id);
+    if (!group) {result.push({...row,key:row.id,grouped:false,members:[row.id],missing:[]});continue;}
+    if (seen.has(group.id)) continue;seen.add(group.id);
+    const rows = board.rows.filter(r => group.members.includes(r.id)), missing = group.members.filter(id => !rows.some(row => row.id === id));
+    const total = add(rows.map(r => r.total)), done = add(rows.map(r => r.done)), carried = rows.some(r => r.carried);
+    result.push({...group,key:group.id,grouped:true,total,done,carried,missing,
+      net:missing.length || rows.some(r => !Number.isSafeInteger(r.net)) ? null : add(rows.map(r => r.net)),
+      status:missing.length ? '部分项目未纳入' : total > 0 && done === total ? '已完成' : carried ? '上周延续' : '本周纳入'});
+  }
+  return result;
+}
+
 const weeklyFields = ['business', 'staff', 'efficiency', 'delivery', 'notes'];
 const weeklyId = value => typeof value === 'string' && /^[1-9]\d*$/.test(value);
 const weeklyCount = value => Number.isSafeInteger(value) && value >= 0;
@@ -1885,6 +1949,7 @@ function validWeeklyBoards(value) {
     try {
       return item?.schema === 1 && typeof item.workspace === 'string' && /^\/workspaces\/[^/]+\/projects\/?$/.test(item.workspace)
         && weeklyRange(item.week).start === item.week && typeof item.collectedAt === 'string' && Number.isFinite(Date.parse(item.collectedAt))
+        && (item.groups === undefined || Array.isArray(item.groups) && validWeeklyGroups(item.groups).length === item.groups.length)
         && Array.isArray(item.rows) && item.rows.length > 0 && new Set(item.rows.map(row => row?.id)).size === item.rows.length
         && item.rows.every(row => weeklyId(row?.id) && weeklyCount(row.total) && weeklyCount(row.done) && row.done <= row.total
           && (row.baseline == null || weeklyCount(row.baseline)) && (row.net == null || Number.isSafeInteger(row.net))
@@ -1919,6 +1984,11 @@ function weeklyScope({workspace, week, selected = [], excluded = [], boards = []
   for (const row of [...selected, ...(current?.rows || []), ...weeklyPrevious({workspace, week, boards, snapshots}).filter(r => r.done < r.total)]) {
     if (weeklyId(row?.id) && !excludedIds.has(row.id) && !rows.has(row.id)) rows.set(row.id, {id: row.id, name: weeklyText(row.name)});
   }
+  const groups = weeklyGroupsFor(validWeeklyBoards(boards), workspace, week);
+  const known = new Map(validWeeklyBoards(boards).filter(b => b.workspace === workspace && b.week <= week).sort((a,b) => a.week.localeCompare(b.week) || a.collectedAt.localeCompare(b.collectedAt)).flatMap(b => b.rows.map(row => [row.id,row])));
+  for (const group of groups) if (group.members.some(id => rows.has(id))) {
+    for (const id of group.members) if (!rows.has(id) && !excludedIds.has(id)) rows.set(id,{id,name:known.get(id)?.name || `项目 ${id}`});
+  }
   return [...rows.values()];
 }
 
@@ -1928,7 +1998,7 @@ function makeWeeklyBoard({workspace, week, projects, rows, boards = [], snapshot
   const previous = new Map(weeklyPrevious({workspace, week, boards, snapshots}).map(row => [row.id, row]));
   const current = new Map((weeklyCurrent(boards, workspace, week)?.rows || []).map(row => [row.id, row]));
   const values = new Map(rows.map(row => [row.id, row]));
-  const result = {schema: 1, workspace, week, collectedAt, rows: projects.map(project => {
+  const result = {schema: 1, workspace, week, collectedAt, groups:weeklyGroupsFor(validWeeklyBoards(boards),workspace,week), rows: projects.map(project => {
     const row = values.get(project.id);
     if (!row || row.error || !weeklyCount(row.total) || !weeklyCount(row.done) || row.done > row.total) throw new Error('项目数量缺失或读取不完整，未保存');
     const prior = previous.get(project.id), existing = current.get(project.id), baseline = prior?.done ?? existing?.baseline ?? null;
@@ -1950,21 +2020,28 @@ function saveWeeklyBoard(boards, board) {
 
 function weeklySheet(board) {
   return {name: '周报看板', headers: ['作业项目', '业务方', '标注人力', '数据总量', '已标注数量', '标注进度', '天人效率', '预计交付时间', '备注', '本周新增数量', '状态', '项目ID'], percentColumns: [5],
-    rows: board.rows.map(row => [row.name, row.business || '', row.staff || '', row.total, row.done, row.total ? row.done / row.total : 0,
-      row.efficiency || '', row.delivery || '', row.notes || '', row.net, row.status || '', row.id])};
+    rows: weeklyDisplayRows(board).map(row => [row.name, row.business || '', row.staff || '', row.total, row.done, row.total ? row.done / row.total : 0,
+      row.efficiency || '', row.delivery || '', row.notes || '', row.net, row.status || '', row.members.join(',')])};
 }
 
-return {weeklyRange, validWeeklyBoards, weeklyScope, makeWeeklyBoard, saveWeeklyBoard, weeklySheet};
+
+return {validWeeklyGroups, weeklyGroupsFor, setWeeklyGroup, removeWeeklyGroup, weeklyDisplayRows, weeklyRange, validWeeklyBoards, weeklyScope, makeWeeklyBoard, saveWeeklyBoard, weeklySheet};
 })();
 function mountWeeklyBoard(container, callbacks) {
   const STORE = 'insta360-project-weekly-board-v1';
   const localDate = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; };
   const currentWeek = () => Weekly.weeklyRange(localDate()).start;
-  let scope = {workspace:'', selected:[], excluded:[]}, scopeKey = '', scopeWeek = currentWeek(), week = currentWeek(), record = null, controller = null, externalBusy = false, revision = 0, warning = '';
+  let scope = {workspace:'', selected:[], excluded:[]}, scopeKey = '', scopeWeek = currentWeek(), week = currentWeek(), record = null, controller = null, externalBusy = false, revision = 0, warning = '', editingGroup = '';
   const $ = selector => container.querySelector(selector);
   container.innerHTML = `<div class="week-controls"><label>周报周次 <select data-week-select aria-label="周报周次"></select></label><button type="button" data-action="weekly-read">读取 / 更新本周</button><button type="button" data-action="weekly-copy" disabled>复制周报表</button><button type="button" data-action="weekly-export" disabled>导出周报 Excel</button></div>
     <p class="week-help">按周一至周日保存。上周未完成项目自动延续；累计已标注 = 上周累计 + 本周新增数量。重复刷新更新本周记录。</p>
     <p data-week-range class="week-help"></p><div data-week-status role="status" aria-live="polite"></div><div data-week-totals class="week-totals"></div>
+    <details data-week-groups class="week-group-editor" hidden><summary>项目合并 <span data-week-group-count></span></summary>
+      <p class="week-help">选择两个以上项目包并命名，其余包继续单独统计。合并项保存后下周继续使用，可修改或拆开；人力由你填写。</p>
+      <div class="week-group-fields"><label>编辑合并项<select data-week-group-select data-week-group-control aria-label="编辑合并项"></select></label><label>合并名称<input data-week-group-name data-week-group-control maxlength="200" placeholder="例如：城市街拍" aria-label="合并名称"></label></div>
+      <div data-week-group-members class="week-group-members" role="group" aria-label="选择合并的项目包"></div>
+      <div class="week-group-buttons"><button type="button" data-week-group-save data-week-group-control>保存合并项</button><button type="button" data-week-group-remove data-week-group-control>拆开为单独项目</button></div>
+    </details>
     <div class="week-table-wrap"><table class="week-table"><thead><tr>${['作业项目','业务方','标注人力','数据总量','已标注数量','标注进度','天人效率','预计交付时间','备注','本周新增数量','状态'].map(h=>`<th>${h}</th>`).join('')}</tr></thead><tbody data-week-board-body></tbody></table></div>
     <p data-week-empty class="week-help">勾选项目后点击“读取 / 更新本周”。首次保存建立基准，后续可查看每周进展。</p>
     <p class="week-help">数据总量与已标注数量取平台当前项目汇总，标注进度 = 已标注数量 ÷ 数据总量；本周新增数量 = 当前累计已标注 − 上周累计已标注，无上周基准时显示“—”。回退保留负数。人力等业务列可填写，改后自动保存在本机；历史周只读。</p>`;
@@ -1981,6 +2058,46 @@ function mountWeeklyBoard(container, callbacks) {
     $('[data-week-select]').disabled = !!controller;
     for (const action of ['weekly-copy','weekly-export']) $(`[data-action="${action}"]`).disabled = busy || !record;
     for (const input of container.querySelectorAll('[data-week-edit]')) input.disabled = busy;
+    for (const control of container.querySelectorAll('[data-week-group-control]')) control.disabled = busy || !record || week!==currentWeek();
+    for (const input of container.querySelectorAll('[data-week-group-member]')) input.disabled = busy || !record || week!==currentWeek() || input.dataset.occupied==='true';
+    $('[data-week-group-remove]').disabled = busy || !record || week!==currentWeek() || !editingGroup;
+  }
+  function renderGroups() {
+    const groups=record?.groups || [], select=$('[data-week-group-select]');
+    $('[data-week-groups]').hidden=!record || week!==currentWeek();
+    $('[data-week-group-count]').textContent=groups.length?`（${groups.length} 个合并项）`:'（可选）';
+    if(!groups.some(group=>group.id===editingGroup))editingGroup='';
+    select.replaceChildren();
+    const fresh=document.createElement('option');fresh.value='';fresh.textContent='新建合并项';select.append(fresh);
+    for(const group of groups){const option=document.createElement('option');option.value=group.id;option.textContent=group.name;select.append(option);}
+    select.value=editingGroup;
+    const current=groups.find(group=>group.id===editingGroup);
+    $('[data-week-group-name]').value=current?.name || '';
+    $('[data-week-group-save]').textContent=current?'保存修改':'保存合并项';
+    const members=$('[data-week-group-members]');members.replaceChildren();
+    const available=new Map((record?.rows||[]).map(row=>[row.id,row]));
+    for(const id of current?.members || [])if(!available.has(id))available.set(id,{id,name:`项目 ${id}（本周未纳入）`});
+    for(const row of available.values()){
+      const other=groups.find(group=>group.id!==editingGroup && group.members.includes(row.id));
+      const label=document.createElement('label'),checkbox=document.createElement('input'),text=document.createElement('span');
+      checkbox.type='checkbox';checkbox.dataset.weekGroupMember=row.id;checkbox.dataset.occupied=String(!!other);checkbox.checked=!!current?.members.includes(row.id);
+      text.textContent=`${row.name} · ID ${row.id}${other?` · 已归入「${other.name}」`:''}`;label.append(checkbox,text);members.append(label);
+    }
+    actions();
+  }
+  function saveGroup() {
+    if(!record||controller||externalBusy||week!==currentWeek())return;
+    try{
+      const id=editingGroup || `group-${Date.now().toString(36)}-${Math.random().toString(36).slice(2,10)}`;
+      const members=[...container.querySelectorAll('[data-week-group-member]:checked')].map(input=>input.dataset.weekGroupMember);
+      const updated=Weekly.setWeeklyGroup(record,{id,name:$('[data-week-group-name]').value,members});
+      write(updated);record=updated;editingGroup=id;render();say('合并项已保存，未合并的项目仍单独统计。');
+    }catch(error){say(`合并设置未保存：${error.message}`);}
+  }
+  function removeGroup() {
+    if(!record||!editingGroup||controller||externalBusy||week!==currentWeek())return;
+    try{const updated=Weekly.removeWeeklyGroup(record,editingGroup);write(updated);record=updated;editingGroup='';render();say('已拆开，各项目恢复单独统计，原始数量和信息已保留。');}
+    catch(error){say(`拆开未保存：${error.message}`);}
   }
   function render() {
     const select = $('[data-week-select]'), weeks = [...new Set([currentWeek(), ...load().filter(b=>b.workspace===scope.workspace).map(b=>b.week)])].sort().reverse();
@@ -1991,7 +2108,8 @@ function mountWeeklyBoard(container, callbacks) {
     $('[data-week-range]').textContent=`${range.start} 至 ${range.end}${record ? ` · 采集时间：${new Date(record.collectedAt).toLocaleString('zh-CN',{hour12:false})}` : ''}`;
     const body=$('[data-week-board-body]');body.replaceChildren();
     $('[data-week-empty]').hidden=!!record;
-    for(const row of record?.rows || []) {
+    const display=record?Weekly.weeklyDisplayRows(record):[];
+    for(const row of display) {
       const tr=document.createElement('tr');tr.dataset.weekProject=row.id;
       if(row.status==='已完成')tr.classList.add('week-complete');
       if(row.carried)tr.classList.add('week-carried');
@@ -2003,15 +2121,24 @@ function mountWeeklyBoard(container, callbacks) {
           if(week!==currentWeek())td.textContent=row[value]||'—';
           else {const input=document.createElement(value==='notes'?'textarea':'input');input.dataset.weekEdit=value;input.dataset.id=row.id;input.value=row[value]||'';input.maxLength=12000;input.setAttribute('aria-label',`${fields[value]} · ${row.name}（ID ${row.id}）`);input.placeholder='填写';td.append(input);}
         } else td.textContent=value;
-        if(index===0)td.title=`项目ID ${row.id}`;
+        if(index===0){
+          td.title=`项目ID ${row.members.join(', ')}`;
+          if(row.grouped){
+            td.replaceChildren();const title=document.createElement('strong');title.textContent=row.name;
+            const details=document.createElement('details'),summary=document.createElement('summary');details.dataset.weekGroupDetail=row.id;
+            summary.textContent=`${row.members.length-row.missing.length}/${row.members.length} 个包 · 查看明细`;details.append(summary);
+            for(const id of row.members){const item=record.rows.find(r=>r.id===id),line=document.createElement('p');line.textContent=item?`${item.name}（ID ${id}）：${item.done} / ${item.total}，${item.total?(item.done/item.total*100).toFixed(2):'0.00'}%`:`ID ${id}：本周未纳入`;details.append(line);}
+            td.append(title,details);
+          }
+        }
         tr.append(td);
       });
       body.append(tr);
     }
     const total=(record?.rows||[]).reduce((s,r)=>({total:s.total+r.total,done:s.done+r.done}),{total:0,done:0});
-    $('[data-week-totals]').textContent=record?`${record.rows.length} 个项目 · 数据总量 ${total.total.toLocaleString('en-US')} · 已标注 ${total.done.toLocaleString('en-US')} · 标注进度 ${total.total?(total.done/total.total*100).toFixed(2):'0.00'}%` : '';
+    $('[data-week-totals]').textContent=record?`${display.length} 个统计项（${record.rows.length} 个项目包） · 数据总量 ${total.total.toLocaleString('en-US')} · 已标注 ${total.done.toLocaleString('en-US')} · 标注进度 ${total.total?(total.done/total.total*100).toFixed(2):'0.00'}%` : '';
     if(!controller)say(warning || (record?`已保存周报 · ${record.rows.filter(r=>r.carried).length} 个上周延续项目${week===currentWeek()?' · 业务列改后自动保存':' · 历史周只读'}`:'尚无本周记录。读取成功后自动保存；不会把未读取数量当成 0。'));
-    actions();callbacks.onChange?.();
+    renderGroups();actions();callbacks.onChange?.();
   }
 
   async function read() {
@@ -2042,7 +2169,13 @@ function mountWeeklyBoard(container, callbacks) {
 
   function sheets() {
     if(!record)return [];
-    return [Weekly.weeklySheet(record),{name:'周报范围与口径',headers:['项目','说明'],rows:[['周报周期',`${record.week} 至 ${Weekly.weeklyRange(record.week).end}`],['工作区',record.workspace],['采集时间',record.collectedAt],['累计方式','当前平台累计已标注；上周累计 + 本周新增数量 = 当前累计，同周刷新覆盖记录，不重复累加。'],['本周新增数量','与上周相同项目ID的已标注累计数之差；无基准留空，回退保留负数。'],['数据总量与进度','平台当前项目总任务数和已标注任务数；不是本周新增数据量。'],['范围','本周所选项目、本周已保存项目与上周未完成项目的并集，排除已剔除项目。'],['保存位置','此浏览器油猴存储；更换浏览器不会自动同步。']]}];
+    const result=[Weekly.weeklySheet(record)];
+    if(record.groups?.length){
+      result.push({...Weekly.weeklySheet({...record,groups:[]}),name:'周报项目明细'});
+      result.push({name:'周报合并设置',headers:['合并名称','成员项目ID','本周纳入ID','未纳入ID','业务方','标注人力','天人效率','预计交付时间','备注'],rows:record.groups.map(group=>[group.name,group.members.join(','),group.members.filter(id=>record.rows.some(r=>r.id===id)).join(','),group.members.filter(id=>!record.rows.some(r=>r.id===id)).join(','),...['business','staff','efficiency','delivery','notes'].map(key=>group[key]||'')])});
+    }
+    result.push({name:'周报范围与口径',headers:['项目','说明'],rows:[['周报周期',`${record.week} 至 ${Weekly.weeklyRange(record.week).end}`],['工作区',record.workspace],['采集时间',record.collectedAt],['累计方式','当前平台累计已标注；上周累计 + 本周新增数量 = 当前累计，同周刷新覆盖记录，不重复累加。'],['本周新增数量','与上周相同项目ID的已标注累计数之差；无基准留空，回退保留负数。'],['项目合并','同一工作区内手工分组；总量和已标注相加，进度按合计数量计算。人力、效率手工填写。组内成员均有基准时合计新增；部分成员未纳入时明确提示，新增留空。'],['数据总量与进度','平台当前项目总任务数和已标注任务数；不是本周新增数据量。'],['范围','本周所选项目、本周已保存项目、上周未完成项目及其合并组成员的并集，排除已剔除项目。'],['保存位置','此浏览器油猴存储；更换浏览器不会自动同步。']]});
+    return result;
   }
   async function copy(){
     if(!record||controller)return;
@@ -2055,11 +2188,14 @@ function mountWeeklyBoard(container, callbacks) {
     if(!record||controller)return;
     try{const url=URL.createObjectURL(new Blob([Core.workbookBytes(sheets())],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));const a=document.createElement('a');a.href=url;a.download=`项目周报_${record.week}.xlsx`;container.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);say('已导出周报 Excel。');}catch(error){say(`导出失败：${error.message}`);}
   }
-  $('[data-week-select]').addEventListener('change',event=>{week=event.target.value;warning='';record=savedForWeek();render();});
+  $('[data-week-select]').addEventListener('change',event=>{week=event.target.value;warning='';editingGroup='';record=savedForWeek();render();});
+  $('[data-week-group-select]').addEventListener('change',event=>{editingGroup=event.target.value;renderGroups();});
+  $('[data-week-group-save]').addEventListener('click',saveGroup);
+  $('[data-week-group-remove]').addEventListener('click',removeGroup);
   container.addEventListener('change',event=>{
     const field=event.target.dataset.weekEdit,id=event.target.dataset.id;
-    if(!field||!record||controller||week!==currentWeek())return;
-    const row=record.rows.find(r=>r.id===id);if(!row)return;
+    if(!['business','staff','efficiency','delivery','notes'].includes(field)||!record||controller||externalBusy||week!==currentWeek())return;
+    const row=record.rows.find(r=>r.id===id)||record.groups?.find(g=>g.id===id);if(!row)return;
     const old=row[field];row[field]=event.target.value;
     try{write(record);say('业务信息已保存到本周周报。');}catch(error){row[field]=old;event.target.value=old;say(`保存失败：${error.message}`);}
   });
@@ -2992,6 +3128,18 @@ function mountWeeklyBoard(container, callbacks) {
         #${PANEL_ID} [data-week-status]{font-size:13px;color:#334155;white-space:pre-wrap;overflow-wrap:anywhere;min-height:22px}
         #${PANEL_ID} .week-totals{padding:12px;background:#eff6ff;border-radius:7px;margin:10px 0;color:#1e40af;font-size:13px;line-height:1.7}
         #${PANEL_ID} .week-totals:empty{display:none}
+        #${PANEL_ID} .week-group-editor{padding:10px 12px;margin:10px 0;border:1px solid #cbd5e1;border-radius:7px;background:#f8fafc}
+        #${PANEL_ID} .week-group-editor>summary{font-weight:600;color:#1d4ed8}
+        #${PANEL_ID} .week-group-fields{display:flex;flex-wrap:wrap;gap:10px;margin:10px 0}
+        #${PANEL_ID} .week-group-fields label{display:flex;flex-direction:column;gap:5px;flex:1;min-width:180px;font-size:12px}
+        #${PANEL_ID} .week-group-fields select,#${PANEL_ID} .week-group-fields input{box-sizing:border-box;width:100%;font:inherit;padding:7px;border:1px solid #cbd5e1;border-radius:5px;background:#fff;color:#334155}
+        #${PANEL_ID} .week-group-members{max-height:190px;overflow:auto;display:grid;gap:4px;margin:8px 0}
+        #${PANEL_ID} .week-group-members label{display:flex;align-items:flex-start;gap:7px;padding:5px;font-size:12px;overflow-wrap:anywhere}
+        #${PANEL_ID} .week-group-members input{flex:none;margin:3px 0 0;accent-color:#2563eb}
+        #${PANEL_ID} .week-group-buttons{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+        #${PANEL_ID} [data-week-group-save]{background:#2563eb;border-color:#2563eb;color:white}
+        #${PANEL_ID} [data-week-group-detail]{font-size:11px;font-weight:400;margin-top:6px}
+        #${PANEL_ID} [data-week-group-detail] p{white-space:normal;margin:5px 0;line-height:1.5;color:#64748b}
         #${PANEL_ID} .week-table-wrap{overflow:auto;max-height:380px;border:1px solid #cbd5e1;border-radius:7px;background:white}
         #${PANEL_ID} .week-table{border-collapse:separate;border-spacing:0;font-size:12px;min-width:1270px;width:100%}
         #${PANEL_ID} .week-table th{background:#fff3a6;color:#3f3a22;position:sticky;top:0;z-index:1;text-align:left;font-weight:600}
