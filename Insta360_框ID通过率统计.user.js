@@ -1995,7 +1995,7 @@ function mountWeeklyBoard(container, callbacks) {
       const tr=document.createElement('tr');tr.dataset.weekProject=row.id;
       if(row.status==='已完成')tr.classList.add('week-complete');
       if(row.carried)tr.classList.add('week-carried');
-      const values=[row.name,'business','staff',row.total,row.done,row.total?`${(row.done/row.total*100).toFixed(2)}%`:'0.00%','efficiency','delivery','notes',row.net===null?'—':(row.net>0?'+':'')+row.net,row.status];
+      const values=[row.name,'business','staff',row.total,row.done,row.total?`${(row.done/row.total*100).toFixed(2)}%`:'0.00%','efficiency','delivery','notes',row.net==null?'—':(row.net>0?'+':'')+row.net,row.status||'—'];
       const fields={business:'业务方',staff:'标注人力',efficiency:'天人效率',delivery:'预计交付时间',notes:'备注'};
       values.forEach((value,index)=>{
         const td=document.createElement('td');
