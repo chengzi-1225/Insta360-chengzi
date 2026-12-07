@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Insta360 框ID通过率统计
 // @namespace    local.insta360.region-pass-rate
-// @version      1.5.5
-// @description  统计数据统一入口：项目ID、进度周报、历史通过率和按标注员合并评论。
+// @version      1.6.0
+// @description  统计数据统一入口：项目ID、进度、周报看板、历史通过率和合并评论。
 // @match        https://label.insta360.com/*
 // @homepageURL  https://github.com/chengzi-1225/Insta360-chengzi
 // @downloadURL  https://raw.githubusercontent.com/chengzi-1225/Insta360-chengzi/main/Insta360_框ID通过率统计.user.js
@@ -17,7 +17,7 @@
 (function () {
 'use strict';
 if (window.top !== window.self || document.documentElement.hasAttribute('data-i360-stats-loaded')) return;
-document.documentElement.setAttribute('data-i360-stats-loaded', '2.0.5');
+document.documentElement.setAttribute('data-i360-stats-loaded', '2.1.0');
 const Core = (() => {
 const DEFAULT_ORIGIN = 'https://label.insta360.com';
 const FIELD_NAMES = ['url', 'reviewer', 'annotator', 'result', 'reason', 'comment', 'ratio', 'image', 'attachment'];
@@ -1861,6 +1861,224 @@ function mountReviewTools(container, callbacks = {}) {
   };
 }
 
+const Weekly = (() => {
+const weeklyFields = ['business', 'staff', 'efficiency', 'delivery', 'notes'];
+const weeklyId = value => typeof value === 'string' && /^[1-9]\d*$/.test(value);
+const weeklyCount = value => Number.isSafeInteger(value) && value >= 0;
+const weeklyText = value => typeof value === 'string' ? value.slice(0, 12000) : '';
+
+function weeklyRange(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error('周报日期无效');
+  const date = new Date(value + 'T12:00:00Z');
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== value) throw new Error('周报日期无效');
+  date.setUTCDate(date.getUTCDate() - (date.getUTCDay() + 6) % 7);
+  const start = date.toISOString().slice(0, 10);
+  date.setUTCDate(date.getUTCDate() + 6);
+  const end = date.toISOString().slice(0, 10);
+  date.setUTCDate(date.getUTCDate() - 13);
+  return {start, end, previous: date.toISOString().slice(0, 10)};
+}
+
+function validWeeklyBoards(value) {
+  if (!Array.isArray(value)) return [];
+  return value.filter(item => {
+    try {
+      return item?.schema === 1 && typeof item.workspace === 'string' && /^\/workspaces\/[^/]+\/projects\/?$/.test(item.workspace)
+        && weeklyRange(item.week).start === item.week && typeof item.collectedAt === 'string' && Number.isFinite(Date.parse(item.collectedAt))
+        && Array.isArray(item.rows) && item.rows.length > 0 && new Set(item.rows.map(row => row?.id)).size === item.rows.length
+        && item.rows.every(row => weeklyId(row?.id) && weeklyCount(row.total) && weeklyCount(row.done) && row.done <= row.total
+          && (row.baseline == null || weeklyCount(row.baseline)) && (row.net == null || Number.isSafeInteger(row.net))
+          && weeklyFields.every(key => row[key] == null || typeof row[key] === 'string'));
+    } catch { return false; }
+  });
+}
+
+function weeklyPrevious({workspace, week, boards = [], snapshots = []}) {
+  const previous = weeklyRange(week).previous;
+  const saved = validWeeklyBoards(boards).filter(b => b.workspace === workspace && b.week === previous)
+    .sort((a, b) => b.collectedAt.localeCompare(a.collectedAt))[0];
+  if (saved) return saved.rows;
+  // The old snapshot feature grouped entire selections. Recover each project's
+  // latest last-week baseline even if this week's selection is different.
+  const rows = new Map();
+  for (const snapshot of (Array.isArray(snapshots) ? snapshots : []).filter(s => s?.workspace === workspace && s.date >= previous && s.date < week && Array.isArray(s.rows))
+    .sort((a, b) => b.date.localeCompare(a.date) || String(b.collectedAt).localeCompare(String(a.collectedAt)))) {
+    for (const row of snapshot.rows) if (weeklyId(row?.id) && weeklyCount(row.total) && weeklyCount(row.done) && row.done <= row.total && !rows.has(row.id)) rows.set(row.id, row);
+  }
+  return [...rows.values()];
+}
+
+function weeklyCurrent(boards, workspace, week) {
+  return validWeeklyBoards(boards).filter(b => b.workspace === workspace && b.week === week)
+    .sort((a, b) => b.collectedAt.localeCompare(a.collectedAt))[0];
+}
+
+function weeklyScope({workspace, week, selected = [], excluded = [], boards = [], snapshots = []}) {
+  const rows = new Map(), excludedIds = new Set(excluded);
+  const current = weeklyCurrent(boards, workspace, week);
+  for (const row of [...selected, ...(current?.rows || []), ...weeklyPrevious({workspace, week, boards, snapshots}).filter(r => r.done < r.total)]) {
+    if (weeklyId(row?.id) && !excludedIds.has(row.id) && !rows.has(row.id)) rows.set(row.id, {id: row.id, name: weeklyText(row.name)});
+  }
+  return [...rows.values()];
+}
+
+function makeWeeklyBoard({workspace, week, projects, rows, boards = [], snapshots = [], collectedAt}) {
+  if (!Array.isArray(projects) || !projects.length || !Array.isArray(rows) || rows.length !== projects.length || new Set(projects.map(p => p.id)).size !== projects.length
+      || new Set(rows.map(r => r?.id)).size !== rows.length) throw new Error('周报项目读取不完整，未保存');
+  const previous = new Map(weeklyPrevious({workspace, week, boards, snapshots}).map(row => [row.id, row]));
+  const current = new Map((weeklyCurrent(boards, workspace, week)?.rows || []).map(row => [row.id, row]));
+  const values = new Map(rows.map(row => [row.id, row]));
+  const result = {schema: 1, workspace, week, collectedAt, rows: projects.map(project => {
+    const row = values.get(project.id);
+    if (!row || row.error || !weeklyCount(row.total) || !weeklyCount(row.done) || row.done > row.total) throw new Error('项目数量缺失或读取不完整，未保存');
+    const prior = previous.get(project.id), existing = current.get(project.id), baseline = prior?.done ?? existing?.baseline ?? null;
+    const carry = prior ? prior.done < prior.total : existing?.carried === true;
+    return {id: project.id, name: weeklyText(row.name || project.name) || `项目 ${project.id}`, total: row.total, done: row.done,
+      baseline, net: baseline === null ? null : row.done - baseline, carried: carry,
+      status: row.total > 0 && row.done === row.total ? '已完成' : carry ? '上周延续' : '本周纳入',
+      ...Object.fromEntries(weeklyFields.map(key => [key, weeklyText(existing?.[key] ?? prior?.[key])]))};
+  })};
+  if (validWeeklyBoards([result]).length !== 1) throw new Error('周报日期、项目或数量无效，未保存');
+  return result;
+}
+
+function saveWeeklyBoard(boards, board) {
+  if (validWeeklyBoards([board]).length !== 1) throw new Error('周报数据不完整，未保存');
+  return [...validWeeklyBoards(boards).filter(b => b.workspace !== board.workspace || b.week !== board.week), board]
+    .sort((a, b) => a.week.localeCompare(b.week));
+}
+
+function weeklySheet(board) {
+  return {name: '周报看板', headers: ['作业项目', '业务方', '标注人力', '数据总量', '已标注数量', '标注进度', '天人效率', '预计交付时间', '备注', '本周新增数量', '状态', '项目ID'], percentColumns: [5],
+    rows: board.rows.map(row => [row.name, row.business || '', row.staff || '', row.total, row.done, row.total ? row.done / row.total : 0,
+      row.efficiency || '', row.delivery || '', row.notes || '', row.net, row.status || '', row.id])};
+}
+
+return {weeklyRange, validWeeklyBoards, weeklyScope, makeWeeklyBoard, saveWeeklyBoard, weeklySheet};
+})();
+function mountWeeklyBoard(container, callbacks) {
+  const STORE = 'insta360-project-weekly-board-v1';
+  const localDate = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; };
+  const currentWeek = () => Weekly.weeklyRange(localDate()).start;
+  let scope = {workspace:'', selected:[], excluded:[]}, scopeKey = '', scopeWeek = currentWeek(), week = currentWeek(), record = null, controller = null, externalBusy = false, revision = 0, warning = '';
+  const $ = selector => container.querySelector(selector);
+  container.innerHTML = `<div class="week-controls"><label>周报周次 <select data-week-select aria-label="周报周次"></select></label><button type="button" data-action="weekly-read">读取 / 更新本周</button><button type="button" data-action="weekly-copy" disabled>复制周报表</button><button type="button" data-action="weekly-export" disabled>导出周报 Excel</button></div>
+    <p class="week-help">按周一至周日保存。上周未完成项目自动延续；累计已标注 = 上周累计 + 本周新增数量。重复刷新更新本周记录。</p>
+    <p data-week-range class="week-help"></p><div data-week-status role="status" aria-live="polite"></div><div data-week-totals class="week-totals"></div>
+    <div class="week-table-wrap"><table class="week-table"><thead><tr>${['作业项目','业务方','标注人力','数据总量','已标注数量','标注进度','天人效率','预计交付时间','备注','本周新增数量','状态'].map(h=>`<th>${h}</th>`).join('')}</tr></thead><tbody data-week-board-body></tbody></table></div>
+    <p data-week-empty class="week-help">勾选项目后点击“读取 / 更新本周”。首次保存建立基准，后续可查看每周进展。</p>
+    <p class="week-help">数据总量与已标注数量取平台当前项目汇总，标注进度 = 已标注数量 ÷ 数据总量；本周新增数量 = 当前累计已标注 − 上周累计已标注，无上周基准时显示“—”。回退保留负数。人力等业务列可填写，改后自动保存在本机；历史周只读。</p>`;
+
+  function load() { return Weekly.validWeeklyBoards(callbacks.readStorage(STORE, [])); }
+  function snapshots() { return callbacks.snapshots?.() || []; }
+  function say(message) { $('[data-week-status]').textContent = message; callbacks.onStatus?.(message); }
+  function write(board) { callbacks.writeStorage(STORE, Weekly.saveWeeklyBoard(load(), board)); }
+  function savedForWeek() { return load().filter(b=>b.workspace===scope.workspace && b.week===week).sort((a,b)=>b.collectedAt.localeCompare(a.collectedAt))[0] || null; }
+  function projects() { return Weekly.weeklyScope({...scope, week, boards:load(), snapshots:snapshots()}); }
+  function actions() {
+    const busy = !!controller || externalBusy;
+    $('[data-action="weekly-read"]').disabled = busy || week!==currentWeek() || !projects().length;
+    $('[data-week-select]').disabled = !!controller;
+    for (const action of ['weekly-copy','weekly-export']) $(`[data-action="${action}"]`).disabled = busy || !record;
+    for (const input of container.querySelectorAll('[data-week-edit]')) input.disabled = busy;
+  }
+  function render() {
+    const select = $('[data-week-select]'), weeks = [...new Set([currentWeek(), ...load().filter(b=>b.workspace===scope.workspace).map(b=>b.week)])].sort().reverse();
+    if (!weeks.includes(week)) week = currentWeek();
+    select.replaceChildren(...weeks.map(value=>{const option=document.createElement('option');option.value=value;const range=Weekly.weeklyRange(value);option.textContent=`${range.start} 至 ${range.end}${value===currentWeek()?' · 本周':''}`;return option;}));
+    select.value=week;
+    const range=Weekly.weeklyRange(week);
+    $('[data-week-range]').textContent=`${range.start} 至 ${range.end}${record ? ` · 采集时间：${new Date(record.collectedAt).toLocaleString('zh-CN',{hour12:false})}` : ''}`;
+    const body=$('[data-week-board-body]');body.replaceChildren();
+    $('[data-week-empty]').hidden=!!record;
+    for(const row of record?.rows || []) {
+      const tr=document.createElement('tr');tr.dataset.weekProject=row.id;
+      if(row.status==='已完成')tr.classList.add('week-complete');
+      if(row.carried)tr.classList.add('week-carried');
+      const values=[row.name,'business','staff',row.total,row.done,row.total?`${(row.done/row.total*100).toFixed(2)}%`:'0.00%','efficiency','delivery','notes',row.net===null?'—':(row.net>0?'+':'')+row.net,row.status];
+      const fields={business:'业务方',staff:'标注人力',efficiency:'天人效率',delivery:'预计交付时间',notes:'备注'};
+      values.forEach((value,index)=>{
+        const td=document.createElement('td');
+        if([1,2,6,7,8].includes(index)) {
+          if(week!==currentWeek())td.textContent=row[value]||'—';
+          else {const input=document.createElement(value==='notes'?'textarea':'input');input.dataset.weekEdit=value;input.dataset.id=row.id;input.value=row[value]||'';input.maxLength=12000;input.setAttribute('aria-label',`${fields[value]} · ${row.name}（ID ${row.id}）`);input.placeholder='填写';td.append(input);}
+        } else td.textContent=value;
+        if(index===0)td.title=`项目ID ${row.id}`;
+        tr.append(td);
+      });
+      body.append(tr);
+    }
+    const total=(record?.rows||[]).reduce((s,r)=>({total:s.total+r.total,done:s.done+r.done}),{total:0,done:0});
+    $('[data-week-totals]').textContent=record?`${record.rows.length} 个项目 · 数据总量 ${total.total.toLocaleString('en-US')} · 已标注 ${total.done.toLocaleString('en-US')} · 标注进度 ${total.total?(total.done/total.total*100).toFixed(2):'0.00'}%` : '';
+    if(!controller)say(warning || (record?`已保存周报 · ${record.rows.filter(r=>r.carried).length} 个上周延续项目${week===currentWeek()?' · 业务列改后自动保存':' · 历史周只读'}`:'尚无本周记录。读取成功后自动保存；不会把未读取数量当成 0。'));
+    actions();callbacks.onChange?.();
+  }
+
+  async function read() {
+    if(controller||externalBusy||week!==currentWeek())return;
+    const selected=projects();if(!selected.length)return;
+    const run=++revision, context={...scope}, selectedWeek=week;
+    controller=new AbortController();const signal=controller.signal;
+    warning='';actions();callbacks.onBusy?.(true);say(`正在读取本周 ${selected.length} 个项目…`);
+    const values=[],failures=[];let next=0;
+    async function worker(){
+      while(!signal.aborted && next<selected.length){
+        const project=selected[next++];
+        try{const row=await callbacks.readProject(project.id,signal);if(signal.aborted)return;values.push({...row,id:project.id,name:row.name||project.name});}
+        catch(error){if(signal.aborted)return;failures.push(`${project.name||project.id}：${error.message}`);if(error.auth){failures.push('登录状态失效');controller?.abort();}}
+        if(run===revision && !signal.aborted)say(`正在读取本周项目：${values.length+failures.length}/${selected.length}…`);
+      }
+    }
+    try {
+      await Promise.all([worker(),worker()]);
+      if(signal.aborted)throw new Error('已停止读取');
+      if(run!==revision||selectedWeek!==currentWeek())throw new Error('项目范围或周次已改变');
+      if(failures.length)throw new Error(failures.join('；'));
+      const updated=Weekly.makeWeeklyBoard({workspace:context.workspace,week:selectedWeek,projects:selected,rows:values,boards:load(),snapshots:snapshots(),collectedAt:new Date().toISOString()});
+      write(updated);record=updated;
+    } catch(error) { if(run===revision)warning=`本次未保存：${error.message}。已保存的周报保持不变。`; }
+    finally {if(run===revision){controller=null;render();callbacks.onBusy?.(false);}}
+  }
+
+  function sheets() {
+    if(!record)return [];
+    return [Weekly.weeklySheet(record),{name:'周报范围与口径',headers:['项目','说明'],rows:[['周报周期',`${record.week} 至 ${Weekly.weeklyRange(record.week).end}`],['工作区',record.workspace],['采集时间',record.collectedAt],['累计方式','当前平台累计已标注；上周累计 + 本周新增数量 = 当前累计，同周刷新覆盖记录，不重复累加。'],['本周新增数量','与上周相同项目ID的已标注累计数之差；无基准留空，回退保留负数。'],['数据总量与进度','平台当前项目总任务数和已标注任务数；不是本周新增数据量。'],['范围','本周所选项目、本周已保存项目与上周未完成项目的并集，排除已剔除项目。'],['保存位置','此浏览器油猴存储；更换浏览器不会自动同步。']]}];
+  }
+  async function copy(){
+    if(!record||controller)return;
+    const sheet=Weekly.weeklySheet(record);
+    const rows=sheet.rows.map(row=>row.map((v,i)=>i===5?`${(v*100).toFixed(2)}%`:v));
+    const text=[sheet.headers,...rows].map(row=>row.map(v=>String(v??'').replace(/[\t\r\n]/g,' ')).join('\t')).join('\n');
+    try{if(typeof GM_setClipboard==='function')GM_setClipboard(text,'text');else await navigator.clipboard.writeText(text);say('已复制周报表，可直接粘贴到表格。');}catch{say('复制失败，请导出周报 Excel。');}
+  }
+  function exportFile(){
+    if(!record||controller)return;
+    try{const url=URL.createObjectURL(new Blob([Core.workbookBytes(sheets())],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));const a=document.createElement('a');a.href=url;a.download=`项目周报_${record.week}.xlsx`;container.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);say('已导出周报 Excel。');}catch(error){say(`导出失败：${error.message}`);}
+  }
+  $('[data-week-select]').addEventListener('change',event=>{week=event.target.value;warning='';record=savedForWeek();render();});
+  container.addEventListener('change',event=>{
+    const field=event.target.dataset.weekEdit,id=event.target.dataset.id;
+    if(!field||!record||controller||week!==currentWeek())return;
+    const row=record.rows.find(r=>r.id===id);if(!row)return;
+    const old=row[field];row[field]=event.target.value;
+    try{write(record);say('业务信息已保存到本周周报。');}catch(error){row[field]=old;event.target.value=old;say(`保存失败：${error.message}`);}
+  });
+  return {
+    setScope(value){
+      const key=JSON.stringify(value),now=currentWeek();
+      if(key===scopeKey && now===scopeWeek)return;
+      if(now!==scopeWeek)week=now;
+      scopeWeek=now;scopeKey=key;revision++;controller?.abort();controller=null;scope=value;warning='';
+      if(week!==now&&!load().some(b=>b.workspace===scope.workspace&&b.week===week))week=now;
+      record=savedForWeek();render();callbacks.onBusy?.(false);
+    },
+    setExternalBusy(value){externalBusy=value;actions();},
+    read,copy,export:exportFile,sheets,
+    isBusy(){return !!controller;},hasData(){return !!record;},needsReview(){return !!warning;},
+    cancel(){controller?.abort();},dispose(){revision++;controller?.abort();controller=null;container.replaceChildren();},
+  };
+}
+
 (function () {
   'use strict';
   const PANEL_ID = 'insta360-id-copy-panel';
@@ -1885,6 +2103,7 @@ function mountReviewTools(container, callbacks = {}) {
   let weeklyDate = dateKey(new Date());
   let historySignature = '';
   let reviewTools = null;
+  let weeklyBoard = null;
   let toolView = 'overview';
   let projectSearch = '';
 
@@ -1907,28 +2126,30 @@ function mountReviewTools(container, callbacks = {}) {
   }
 
   function setToolView(mode) {
-    toolView = ['overview', 'history', 'comments'].includes(mode) ? mode : 'overview';
-    for (const viewName of ['overview', 'history', 'comments']) {
+    toolView = ['overview', 'history', 'comments', 'weekly'].includes(mode) ? mode : 'overview';
+    for (const viewName of ['overview', 'history', 'comments', 'weekly']) {
       const tab = panel.querySelector(`[data-action="view-${viewName}"]`);
       tab.setAttribute('aria-selected', String(toolView === viewName));
       tab.tabIndex = toolView === viewName ? 0 : -1;
     }
     panel.querySelector('[data-overview]').hidden = toolView !== 'overview';
-    panel.querySelector('[data-review-tools]').hidden = toolView === 'overview';
+    panel.querySelector('[data-review-tools]').hidden = !['history','comments'].includes(toolView);
+    panel.querySelector('[data-week-board]').hidden = toolView !== 'weekly';
     reviewTools?.setView(toolView);
   }
 
   function updateDashboardActions() {
     if (!panel) return;
-    const overviewBusy = !!statistics?.running, reviewBusy = !!reviewTools?.isBusy();
-    const busy = overviewBusy || reviewBusy;
+    const overviewBusy = !!statistics?.running, reviewBusy = !!reviewTools?.isBusy(), weeklyBusy = !!weeklyBoard?.isBusy();
+    const busy = overviewBusy || reviewBusy || weeklyBusy;
     const start = panel.querySelector('[data-action="stats"]');
     if (start) start.disabled = busy || !selected(activeProjects()).length;
     const stop = panel.querySelector('[data-action="stop-all"]');
     if (stop) stop.hidden = !busy;
     const exportButton = panel.querySelector('[data-action="export-all"]');
-    if (exportButton) exportButton.disabled = busy || !(statistics && !statistics.running || reviewTools?.hasData());
-    reviewTools?.setExternalBusy(overviewBusy);
+    if (exportButton) exportButton.disabled = busy || !(statistics && !statistics.running || reviewTools?.hasData() || weeklyBoard?.hasData());
+    reviewTools?.setExternalBusy(overviewBusy || weeklyBusy);
+    weeklyBoard?.setExternalBusy(overviewBusy || reviewBusy);
   }
 
   function overviewSheets() {
@@ -1944,17 +2165,18 @@ function mountReviewTools(container, callbacks = {}) {
   }
 
   function exportAll() {
-    if (statistics?.running || reviewTools?.isBusy()) return;
-    const sheets = [...overviewSheets(), ...(reviewTools?.sheets() || [])];
+    if (statistics?.running || reviewTools?.isBusy() || weeklyBoard?.isBusy()) return;
+    const sheets = [...overviewSheets(), ...(reviewTools?.sheets() || []), ...(weeklyBoard?.sheets() || [])];
     if (!sheets.length) { notify('请先读取项目进度、历史通过率或评论。'); return; }
     const readState = reviewTools?.readState() || {};
     sheets.push({ name: '本次导出范围', headers: ['功能', '读取状态', '说明'], rows: [
       ['项目进度', statistics ? reportHeading(statistics, reportTotals(statistics)) : '未读取', '平台当前任务数量与进度；不是历史通过率。'],
       ['历史通过率', readState.history ? '已读取' : '未读取', `${readState.start || '不限'} 至 ${readState.end || '不限'}；数据统计/标注信息，通过÷（通过+驳回），不计申诉通过。`],
       ['全部评论', readState.comments ? '已读取' : '未读取', '全部时间；不同项目分别建表，同项目按标注员合并。'],
+      ['周报看板', weeklyBoard?.hasData() ? '已保存' : '未读取', '周次、工作区与采集时间见周报范围与口径；含上周未完成延续项目，可能超出左侧当前所选范围。'],
       ['所选项目', String(selected(activeProjects()).length), selected(activeProjects()).map(project => project.id).join(', ')],
     ] });
-    const needsReview = reviewTools?.needsReview() || statistics && (() => { const totals = reportTotals(statistics); return statistics.reason || totals.failed || totals.pending || totals.reviewMissing; })();
+    const needsReview = weeklyBoard?.needsReview() || reviewTools?.needsReview() || statistics && (() => { const totals = reportTotals(statistics); return statistics.reason || totals.failed || totals.pending || totals.reviewMissing; })();
     try {
       const bytes = Core.workbookBytes(sheets), url = URL.createObjectURL(new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
       const anchor = document.createElement('a'); anchor.href = url; anchor.download = `项目统计_${needsReview ? '待核对_' : ''}${dateKey(new Date())}.xlsx`;
@@ -2411,7 +2633,7 @@ function mountReviewTools(container, callbacks = {}) {
   }
 
   async function startStatistics() {
-    if (statistics?.running || reviewTools?.isBusy()) return;
+    if (statistics?.running || reviewTools?.isBusy() || weeklyBoard?.isBusy()) return;
     syncProjects();
     const projects = selected(activeProjects()).map(project => ({...project}));
     clearStatistics();
@@ -2543,9 +2765,10 @@ function mountReviewTools(container, callbacks = {}) {
     const result = formatted(kept.map(project => project.id));
     if (textarea.value !== result) textarea.value = result;
     const matched = projects.filter(matchesSearch).length;
-    panel.querySelector('[data-search-note]').textContent = projectSearch.trim() ? `显示 ${matched} / ${projects.length} 个；共选中 ${kept.length} 个（含搜索外项目）` : `已选 ${kept.length} 个项目，三个功能共用此范围`;
+    panel.querySelector('[data-search-note]').textContent = projectSearch.trim() ? `显示 ${matched} / ${projects.length} 个；共选中 ${kept.length} 个（含搜索外项目）` : `已选 ${kept.length} 个项目；周报另延续上周未完成项目`;
     const noMatch = panel.querySelector('[data-no-match]'); noMatch.hidden = !projects.length || matched > 0;
     reviewTools?.setProjects(kept.map(project => ({project_id: project.id, project_name: project.name})), selectionKey());
+    weeklyBoard?.setScope({workspace:workspacePath(),selected:kept.map(project=>({...project})),excluded:[...state.excluded],context:selectionKey()});
     renderStatistics();
   }
 
@@ -2654,7 +2877,7 @@ function mountReviewTools(container, callbacks = {}) {
       launcher.id = LAUNCHER_ID;
       launcher.type = 'button';
       launcher.className = 'ovw-toolbar__btn';
-      launcher.title = '打开项目进度、历史通过率与全部评论';
+      launcher.title = '打开项目进度、周报看板、历史通过率与全部评论';
       launcher.setAttribute('aria-controls', PANEL_ID);
       launcher.setAttribute('aria-expanded', 'false');
       launcher.innerHTML = '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" d="M2 2v12h12M5 10V7m4 3V4m4 6V6"/></svg><span>统计数据</span>';
@@ -2761,6 +2984,27 @@ function mountReviewTools(container, callbacks = {}) {
         #${PANEL_ID} [data-weekly-comparison]{font-size:12px;margin:5px 0 0;color:#475569;overflow-wrap:anywhere}
         #${PANEL_ID} [data-history-select]{display:block;width:100%;font:inherit;padding:7px;border:1px solid #cbd5e1;border-radius:5px;margin-top:8px;background:white;color:#334155}
         #${PANEL_ID} .weekly-history{margin:12px 0;font-size:12px;color:#64748b}
+        #${PANEL_ID} .week-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:12px 0}
+        #${PANEL_ID} .week-controls label{display:flex;align-items:center;gap:6px;font-size:12px}
+        #${PANEL_ID} .week-controls select{max-width:260px;font:inherit;padding:7px;border:1px solid #cbd5e1;border-radius:6px;color:#334155;background:white}
+        #${PANEL_ID} [data-action="weekly-read"]{background:#2563eb;color:white;border-color:#2563eb}
+        #${PANEL_ID} .week-help{font-size:12px;color:#64748b;line-height:1.6;margin:8px 0}
+        #${PANEL_ID} [data-week-status]{font-size:13px;color:#334155;white-space:pre-wrap;overflow-wrap:anywhere;min-height:22px}
+        #${PANEL_ID} .week-totals{padding:12px;background:#eff6ff;border-radius:7px;margin:10px 0;color:#1e40af;font-size:13px;line-height:1.7}
+        #${PANEL_ID} .week-totals:empty{display:none}
+        #${PANEL_ID} .week-table-wrap{overflow:auto;max-height:380px;border:1px solid #cbd5e1;border-radius:7px;background:white}
+        #${PANEL_ID} .week-table{border-collapse:separate;border-spacing:0;font-size:12px;min-width:1270px;width:100%}
+        #${PANEL_ID} .week-table th{background:#fff3a6;color:#3f3a22;position:sticky;top:0;z-index:1;text-align:left;font-weight:600}
+        #${PANEL_ID} .week-table td,#${PANEL_ID} .week-table th{padding:9px 10px;border-bottom:1px solid #e2e8f0;white-space:nowrap;vertical-align:middle}
+        #${PANEL_ID} .week-table th:first-child,#${PANEL_ID} .week-table td:first-child{position:sticky;left:0;background:#fff;min-width:180px;max-width:260px;white-space:normal;overflow-wrap:anywhere}
+        #${PANEL_ID} .week-table th:first-child{background:#fff3a6;z-index:2}
+        #${PANEL_ID} .week-table td:nth-child(3),#${PANEL_ID} .week-table td:nth-child(5),#${PANEL_ID} .week-table td:nth-child(7){background:#e8f6fb}
+        #${PANEL_ID} .week-table .week-complete td{background:#f1f2f4}
+        #${PANEL_ID} .week-table .week-carried td:last-child{color:#b45309;font-weight:600}
+        #${PANEL_ID} .week-table input,#${PANEL_ID} .week-table textarea{box-sizing:border-box;font:inherit;color:#334155;padding:5px;border:1px solid #dbe3eb;border-radius:4px;background:#ffffffb3;width:90px;min-height:30px;margin:0}
+        #${PANEL_ID} .week-table textarea{width:200px;height:42px;resize:vertical}
+        #${PANEL_ID} .week-table [data-week-edit="staff"]{width:60px}
+        #${PANEL_ID} .week-table [data-week-edit="delivery"]{width:110px}
         #${PANEL_ID} [aria-label="历史快照报告"]{height:200px}
         #${PANEL_ID} [data-action="stop"]{width:100%}
         #${PANEL_ID} .stats-result-empty{padding:22px 16px;border:1px dashed #cbd5e1;border-radius:8px;background:#f8fafc;color:#64748b;font-size:13px}
@@ -2791,7 +3035,7 @@ function mountReviewTools(container, callbacks = {}) {
         #${PANEL_ID} [data-status]{color:#475569;font-size:12px;margin:0;min-width:0;overflow-wrap:anywhere}
         #${PANEL_ID} summary{cursor:pointer;color:#475569} #${PANEL_ID} textarea{box-sizing:border-box;width:100%;height:76px;margin-top:6px;resize:vertical;font:12px/1.5 monospace}
       </style>
-      <div class="stats-panel-header"><div><strong>项目统计数据</strong><p class="stats-subtitle">选择一次项目，查看进度、历史通过率与全部评论</p></div><div class="stats-window-actions"><button type="button" data-action="maximize" aria-pressed="false">最大化</button><button type="button" data-action="close" aria-label="关闭项目统计面板" title="关闭（Esc），保留选择和结果">×</button></div></div>
+      <div class="stats-panel-header"><div><strong>项目统计数据</strong><p class="stats-subtitle">项目进度、周报看板、历史通过率与全部评论</p></div><div class="stats-window-actions"><button type="button" data-action="maximize" aria-pressed="false">最大化</button><button type="button" data-action="close" aria-label="关闭项目统计面板" title="关闭（Esc），保留选择和结果">×</button></div></div>
       <div class="stats-panel-body"><div class="stats-project-column"><p data-count></p>
       <div class="id-tabs" role="tablist" aria-label="项目清单范围">
         <button type="button" role="tab" data-action="tab-page">本页项目</button>
@@ -2805,7 +3049,7 @@ function mountReviewTools(container, callbacks = {}) {
       <div class="collection-actions"><button type="button" data-action="add" title="只累计本页勾选的项目">累计本页</button><button type="button" data-action="copy-selected">复制所选 ID</button></div>
       <details class="manual-input"><summary>粘贴项目 ID / 链接</summary><textarea data-project-input aria-label="输入项目 ID 或项目链接" placeholder="10,20 或 idlist = [10, 20]"></textarea><button type="button" data-action="import">加入累计清单</button></details>
       </div><div class="stats-result-column">
-      <div class="dashboard-nav"><div class="dashboard-exports"><button type="button" data-action="stop-all" hidden>停止当前读取</button><button type="button" data-action="export-all" disabled>导出已读数据 Excel</button></div><div class="tool-tabs" role="tablist" aria-label="统计功能"><button type="button" role="tab" data-action="view-overview">项目进度</button><button type="button" role="tab" data-action="view-history">历史通过率</button><button type="button" role="tab" data-action="view-comments">全部评论</button></div></div>
+      <div class="dashboard-nav"><div class="dashboard-exports"><button type="button" data-action="stop-all" hidden>停止当前读取</button><button type="button" data-action="export-all" disabled>导出已读数据 Excel</button></div><div class="tool-tabs" role="tablist" aria-label="统计功能"><button type="button" role="tab" data-action="view-overview">项目进度</button><button type="button" role="tab" data-action="view-history">历史通过率</button><button type="button" role="tab" data-action="view-comments">全部评论</button><button type="button" role="tab" data-action="view-weekly">周报看板</button></div></div>
       <div data-overview>
       <div class="stats-actions"><button type="button" data-action="stats">统计所选项目</button><button type="button" data-action="stop" hidden style="display:none">停止统计</button></div>
       <div class="weekly-tools"><label>报告日期<input type="date" data-weekly-date aria-label="本期报告日期"></label><button type="button" data-action="save-snapshot" disabled>保存本期快照</button></div>
@@ -2814,7 +3058,7 @@ function mountReviewTools(container, callbacks = {}) {
       <div data-statistics hidden></div>
       <details class="weekly-history"><summary>历史快照（当前这组项目）</summary><select data-history-select aria-label="查看历史快照日期"></select><textarea readonly hidden aria-label="历史快照报告"></textarea><p>快照仅保存在此浏览器的油猴存储中。报告日期不改变实际采集时间；快照差值表示净变化。</p></details>
       </div>
-      <div data-review-tools hidden></div>
+      <div data-review-tools hidden></div><div data-week-board hidden></div>
       <details class="id-tools"><summary>复制格式 / 累计管理</summary>
       <div class="id-buttons">
         <button type="button" data-action="page">复制本页 ID</button>
@@ -2832,6 +3076,14 @@ function mountReviewTools(container, callbacks = {}) {
       onBusy: () => { if (panel === mountedPanel) updateDashboardActions(); },
       onChange: () => { if (panel === mountedPanel) updateDashboardActions(); },
     });
+    weeklyBoard?.dispose();
+    weeklyBoard = mountWeeklyBoard(panel.querySelector('[data-week-board]'), {
+      readStorage, writeStorage:(key,value)=>{if(typeof GM_setValue==='function')GM_setValue(key,value);else sessionStorage.setItem(key,JSON.stringify(value));},
+      snapshots:loadSnapshots, readProject:projectData,
+      onStatus:message=>{if(panel===mountedPanel)notify(message);},
+      onBusy:()=>{if(panel===mountedPanel)updateDashboardActions();},
+      onChange:()=>{if(panel===mountedPanel)updateDashboardActions();},
+    });
     setToolView(toolView);
     panel.querySelector('[data-weekly-date]').value = weeklyDate;
     panel.querySelector('[data-project-search]').value = projectSearch;
@@ -2840,8 +3092,8 @@ function mountReviewTools(container, callbacks = {}) {
       event.stopPropagation();
       if (type === 'keydown' && event.key === 'Escape') { setPanelOpen(false, true); event.preventDefault(); }
       if (type === 'keydown' && ['ArrowLeft', 'ArrowRight'].includes(event.key) && event.target.closest('.tool-tabs')) {
-        const modes = ['overview', 'history', 'comments'];
-        const next = modes[(modes.indexOf(toolView) + (event.key === 'ArrowRight' ? 1 : 2)) % 3];
+        const modes = ['overview', 'history', 'comments', 'weekly'];
+        const next = modes[(modes.indexOf(toolView) + (event.key === 'ArrowRight' ? 1 : modes.length-1)) % modes.length];
         setToolView(next); panel.querySelector(`[data-action="view-${next}"]`).focus(); event.preventDefault();
       }
     });
@@ -2887,9 +3139,12 @@ function mountReviewTools(container, callbacks = {}) {
       if (button.dataset.action === 'reset-size') { panelSize = null; panelMaximized = false; positionPanel(); return; }
       if (button.dataset.action.startsWith('view-')) { setToolView(button.dataset.action.slice(5)); return; }
       if (button.dataset.action === 'export-all') { exportAll(); return; }
+      if (button.dataset.action === 'weekly-read') { await weeklyBoard?.read(); return; }
+      if (button.dataset.action === 'weekly-copy') { await weeklyBoard?.copy(); return; }
+      if (button.dataset.action === 'weekly-export') { weeklyBoard?.export(); return; }
       if (button.dataset.action === 'stop-all') {
         if (statistics?.running) { statistics.reason = '已停止'; statistics.controller.abort(); }
-        reviewTools?.cancel(); return;
+        reviewTools?.cancel(); weeklyBoard?.cancel(); return;
       }
       try {
         syncProjects();
@@ -2974,6 +3229,7 @@ function mountReviewTools(container, callbacks = {}) {
     const isProjectRoute = /\/workspaces\/[^/]+\/projects(?:\/|$)/.test(location.pathname);
     if (!isProjectRoute) {
       clearStatistics();
+      weeklyBoard?.setScope({workspace:'',selected:[],excluded:[],context:'outside'});
       reviewTools?.setProjects([], 'outside');
       panelOpen = false;
       previousScope = '';
