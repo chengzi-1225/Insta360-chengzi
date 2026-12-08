@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Insta360 框ID通过率统计
 // @namespace    local.insta360.region-pass-rate
-// @version      1.7.1
+// @version      1.7.2
 // @description  统计数据统一入口：项目ID、进度、周报看板、历史通过率和合并评论。
 // @match        https://label.insta360.com/*
 // @homepageURL  https://github.com/chengzi-1225/Insta360-chengzi
@@ -17,7 +17,7 @@
 (function () {
 'use strict';
 if (window.top !== window.self || document.documentElement.hasAttribute('data-i360-stats-loaded')) return;
-document.documentElement.setAttribute('data-i360-stats-loaded', '2.2.1');
+document.documentElement.setAttribute('data-i360-stats-loaded', '2.2.2');
 const Core = (() => {
 const DEFAULT_ORIGIN = 'https://label.insta360.com';
 const FIELD_NAMES = ['url', 'reviewer', 'annotator', 'result', 'reason', 'comment', 'ratio', 'image', 'attachment'];
@@ -1444,9 +1444,7 @@ async function collectCommentProjects(projectIds, { origin = COMMENT_DEFAULT_ORI
   return { projects, summaries, comments, failures, warnings, complete, selection: onlyCommented ? 'comment_count>0' : 'all-tasks' };
 }
 
-const COMMENT_GROUP_HEADERS = ['项目ID', '项目名称', '标注员', '涉及任务数', '已读评论数', '内容分段', '合并评论', '任务链接', '读取状态', '标注员ID', '工作区名称'];
-const COMMENT_DETAIL_HEADERS = ['项目ID', '任务ID', '文件名称', '任务页面链接', '标注员', '审核员', '评论ID', '评论文字', '评论人', '评论时间', '修改时间', '是否已解决', '标注ID', '评论图片', '标注员ID', '工作区名称', '项目名称'];
-const COMMENT_TASK_HEADERS = ['项目ID', '任务ID', '文件名称', '任务页面链接', '标注员', '审核员', '最新审核评论', '任务状态', '最新评论文字', '全部评论文字', '评论条数', '评论读取状态', '详情读取状态', '标注员ID', '工作区名称', '项目名称'];
+const COMMENT_GROUP_HEADERS = ['项目ID', '标注员', '涉及任务数量', '合并评论'];
 
 function groupText(value) { return String(value ?? ''); }
 function groupProjectContext(projectRows, id) {
@@ -1477,14 +1475,16 @@ function taskProblem(row) {
 }
 function commentBlock(row) {
   return [
-    `任务 ${row.任务ID} · 评论 ${row.评论ID}`,
-    row.文件名称 && `文件：${row.文件名称}`,
-    row.评论时间 && `时间：${row.评论时间}`,
-    row.评论人 && `评论人：${row.评论人}`,
-    row.是否已解决 && `已解决：${row.是否已解决}`,
     row.评论文字 || (row.评论图片 ? '（图片评论）' : '（无文字）'),
     row.评论图片 && `图片：${row.评论图片}`,
   ].filter(Boolean).join('\n');
+}
+function mergedTaskComments(rows) {
+  const tasks=new Map();
+  for(const row of rows){const id=groupText(row.任务ID);if(!tasks.has(id))tasks.set(id,[]);tasks.get(id).push(row);}
+  return [...tasks].sort(([a],[b])=>a.localeCompare(b,'en',{numeric:true})).map(([id,comments])=>
+    `任务ID：${id}\n${[...comments].sort(compareComments).map((row,index)=>`${index+1}. ${commentBlock(row)}`).join('\n')}`
+  ).join('\n\n');
 }
 
 function groupProjectComments(output, projectRows = []) {
@@ -1524,9 +1524,14 @@ function groupProjectComments(output, projectRows = []) {
     project_id: group.project_id, project_name: group.project_name, workspace_name: group.workspace_name, annotator_id: group.annotator_id,
     annotator: displayCounts.get(JSON.stringify([group.project_id, group.annotator])) > 1 && group.annotator_id ? `${group.annotator}（ID ${group.annotator_id}）` : group.annotator,
     task_count: group.tasks.size, comment_count: group.comments.length,
-    merged_comments: [...group.comments].sort(compareComments).map(commentBlock).join('\n\n'),
+    merged_comments: mergedTaskComments(group.comments),
     task_urls: [...group.urls].join('\n'), status: group.incomplete ? '待核对（姓名或读取不完整）' : '已读取',
   })).sort((a, b) => (projectOrder.get(a.project_id) ?? Infinity) - (projectOrder.get(b.project_id) ?? Infinity) || a.annotator.localeCompare(b.annotator, 'zh-CN'));
+}
+
+function commentForwardText(group) {
+  const warning=group.status && group.status!=='已读取'?`【${group.status}】\n`:'';
+  return `${warning}项目ID：${group.project_id}\n标注员：${group.annotator}\n涉及任务数量：${group.task_count}\n\n${group.merged_comments || '（暂无评论内容，请核对读取结果）'}`;
 }
 
 // Excel limits a cell to 32,767 characters. Keep room for labels and never split a surrogate pair.
@@ -1545,11 +1550,9 @@ function commentCellParts(value) {
 function commentGroupTable(groups) {
   const rows = [];
   for (const group of groups) {
-    const content = commentCellParts(group.merged_comments), urls = commentCellParts(group.task_urls);
-    const total = Math.max(content.length, urls.length);
-    for (let index = 0; index < total; index++) rows.push([
-      group.project_id, group.project_name, group.annotator, index ? null : group.task_count, index ? null : group.comment_count,
-      `${index + 1}/${total}`, content[index] || '', urls[index] || '', group.status, group.annotator_id || '', group.workspace_name || group.project_name || `项目 ${group.project_id}`,
+    const content = commentCellParts(group.merged_comments);
+    for (let index = 0; index < content.length; index++) rows.push([
+      group.project_id, group.annotator, index ? null : group.task_count, content[index],
     ]);
   }
   return { headers: COMMENT_GROUP_HEADERS.slice(), rows };
@@ -1568,26 +1571,19 @@ function commentProjectSheets(output, projectRows = []) {
   const sheets = [];
   for (const project of output.projects) {
     const id = groupText(project);
-    const context = groupProjectContext(projectRows, id);
-    const withContext = row => ({...row, 项目名称: context.project_name, 工作区名称: context.workspace_name});
-    sheets.push({ name: `项目${id}_标注员汇总`, ...commentGroupTable(groups.filter(row => row.project_id === id)), widths: [12, 26, 20, 14, 14, 12, 90, 65, 30, 14, 28] });
-    const comments = output.comments.filter(row => groupText(row.项目ID) === id).sort((a, b) => groupPerson(a).name.localeCompare(groupPerson(b).name, 'zh-CN') || compareComments(a, b));
-    sheets.push({ name: `项目${id}_评论明细`, headers: COMMENT_DETAIL_HEADERS.slice(), rows: detailRows(comments.map(withContext), COMMENT_DETAIL_HEADERS), widths: [12, 14, 28, 62, 18, 18, 14, 70, 18, 26, 26, 12, 14, 65, 14, 28, 28] });
+    sheets.push({ name: `项目${id}_标注员汇总`, ...commentGroupTable(groups.filter(row => row.project_id === id)), widths: [14, 22, 18, 100] });
   }
-  sheets.push({ name: '任务汇总', headers: COMMENT_TASK_HEADERS.slice(), rows: detailRows(output.summaries.map(row => {const context = groupProjectContext(projectRows, row.项目ID); return {...row, 项目名称: context.project_name, 工作区名称: context.workspace_name};}), COMMENT_TASK_HEADERS) });
   const notes = [
-    ['导出口径', '', '各项目分别建表，优先按标注员账号ID合并；无ID时按姓名匹配，重名无法确认及未知标注员按任务分开保留。评论为全部时间，不使用历史审核日期筛选。'],
-    ...(output.selection === 'comment_count>0' ? [['任务筛选', '', '仅查询评论数大于0的任务并读取其全部时间评论；任务汇总不含零评论任务，已解决评论仍保留。']] : []),
-    ['长内容', '', '长于单元格容量的内容分行保留；标注员汇总的任务数和评论数只在首段显示。'],
     ...output.failures.map(row => [row.项目ID || '', row.任务ID || '', row.说明 || '读取失败']),
     ...output.warnings.map(row => ['', '', typeof row === 'string' ? row : row.message || row.说明 || '用户姓名读取不完整']),
     ...groups.filter(row => row.status !== '已读取').map(row => [row.project_id, '', `${row.annotator}：${row.status}`]),
   ];
-  sheets.push({ name: '读取状态', headers: ['项目ID', '任务ID', '说明', '工作区名称', '项目名称'], rows: detailRows(notes.map(row => { const context = row[0] && /^[1-9]\d*$/.test(String(row[0])) ? groupProjectContext(projectRows, row[0]) : {}; return {项目ID: row[0], 任务ID: row[1], 说明: row[2], 工作区名称: context.workspace_name || '', 项目名称: context.project_name || ''}; }), ['项目ID', '任务ID', '说明', '工作区名称', '项目名称']), widths: [16, 16, 90, 28, 28] });
+  if(output.complete===false&&!notes.length)notes.push(['','','本次读取不完整，请重新读取核对。']);
+  if(notes.length)sheets.push({ name: '读取状态', headers: ['项目ID', '任务ID', '说明'], rows: detailRows(notes.map(row=>({项目ID:row[0],任务ID:row[1],说明:row[2]})), ['项目ID','任务ID','说明']), widths: [16,16,100] });
   return sheets;
 }
 
-return {parseProjectIds, fetchPagedRows, collectCommentProjects, groupProjectComments, commentGroupTable, commentProjectSheets};
+return {parseProjectIds, fetchPagedRows, collectCommentProjects, groupProjectComments, commentForwardText, commentGroupTable, commentProjectSheets};
 })();
 function mountReviewTools(container, callbacks = {}) {
   if (!container) return;
@@ -1645,10 +1641,11 @@ function mountReviewTools(container, callbacks = {}) {
         <section id="commentResults" hidden>
           <div class="resultbar"><strong>评论 · 按项目与标注员汇总</strong><button id="commentCsv" type="button">导出合并评论 CSV</button><button id="commentExcel" class="primary" type="button">导出评论 Excel</button></div>
           <p id="commentSummary" class="hint"></p><div id="commentWarning" class="warning" hidden></div>
-          <div class="tablewrap"><table><thead><tr><th>项目</th><th>标注员</th><th>涉及任务数</th><th>已读评论数</th><th>状态</th><th>工作区名称</th></tr></thead><tbody id="commentBody"></tbody></table></div>
+          <p class="hint">导出仅四列；合并评论按任务 ID 分段、逐条编号。点击“复制此人评论”可直接转发此人在当前项目的全部反馈。超长内容导出时续行，任务数量只在首行显示。</p>
+          <div class="tablewrap"><table id="commentTable"><thead><tr><th>项目ID</th><th>标注员</th><th>涉及任务数量</th><th>合并评论</th></tr></thead><tbody id="commentBody"></tbody></table></div>
           <details><summary>评论读取说明</summary><div id="commentDetails" class="detailsbody"></div></details>
         </section>
-        <div id="rules"><p>通过率 = 数据统计的标注通过总量 ÷（标注通过总量 + 标注被驳回总量）。不额外计入申诉通过量。</p><p>直接按所选项目和日期查询平台“数据统计”的标注信息，包含首尾日期；不再逐条读取任务历史。平台被审核总量与通过+驳回不一致时，保留原值并标记待核对。</p><p>项目所属优先工作区名称，缺失时用项目名称；同一所属、同一账号合并，不同所属分别统计。标注提交总数不含返修和返工；Regions数量按相同项目、日期读取，缺失值显示待核对。</p><p>评论 Excel 每个项目各有标注员汇总、逐条评论明细，另附有评论的任务汇总和读取状态；已解决及图片评论也保留。优先按标注员账号 ID 合并，归属不明的按任务分开标记待核对。</p><p>两项读取均完成后，“导出完整 Excel”同时包含通过率和评论。长评论分行保留。</p></div>
+        <div id="rules"><p>通过率 = 数据统计的标注通过总量 ÷（标注通过总量 + 标注被驳回总量）。不额外计入申诉通过量。</p><p>直接按所选项目和日期查询平台“数据统计”的标注信息，包含首尾日期；不再逐条读取任务历史。平台被审核总量与通过+驳回不一致时，保留原值并标记待核对。</p><p>项目所属优先工作区名称，缺失时用项目名称；同一所属、同一账号合并，不同所属分别统计。标注提交总数不含返修和返工；Regions数量按相同项目、日期读取，缺失值显示待核对。</p><p>评论 Excel 每个项目一张四列表：项目ID、标注员、涉及任务数量、合并评论；同一任务只显示一次任务ID，下面逐条编号。已解决及图片评论保留，读取异常另附“读取状态”。优先按标注员账号 ID 合并，归属不明的按任务分开标记待核对。</p><p>两项读取均完成后，“导出完整 Excel”同时包含通过率和评论。长评论分行保留。</p></div>
       </main>
     </section></div>`;
   root.append(layout);
@@ -1656,6 +1653,7 @@ function mountReviewTools(container, callbacks = {}) {
   $('launcher').hidden = true; $('backdrop').hidden = false; $('panel').removeAttribute('role'); $('panel').removeAttribute('aria-modal');
   css.textContent += `:host{display:block;min-width:0}#launcher,#panel>header{display:none}#backdrop{position:static;display:block;background:transparent;padding:0}#panel{width:100%;height:auto;overflow:visible;background:transparent;border-radius:0;box-shadow:none}main{padding:0;overflow:visible}#metrics{grid-template-columns:repeat(3,minmax(0,1fr))}.metric strong{font-size:21px}.tablewrap{max-height:410px}#readControls{margin:0}#cancel:disabled{display:none}#rules{margin-top:16px}#rules p{margin:5px 0}:host([data-view="comments"]) #historyControls,:host([data-view="comments"]) #results,:host([data-view="history"]) #commentControls,:host([data-view="history"]) #commentHint,:host([data-view="history"]) #commentResults{display:none!important}@media(max-width:650px){.date{width:auto}.toolbar{gap:7px}#metrics{grid-template-columns:repeat(2,1fr)}}`;
   host.dataset.view = 'history';
+  css.textContent += `#commentTable{table-layout:fixed;min-width:480px}#commentTable th:nth-child(1){width:70px}#commentTable th:nth-child(2){width:115px}#commentTable th:nth-child(3){width:90px}#commentTable td{vertical-align:top;white-space:normal;overflow-wrap:anywhere}#commentTable .comment-text{margin:0;font:inherit;white-space:pre-wrap;overflow-wrap:anywhere;max-height:180px;overflow:auto;line-height:1.7}#commentTable .comment-copy{display:block;margin-top:7px;font-size:12px;padding:4px 7px}#commentTable .comment-review{display:block;font-size:12px;color:#a16207;margin-top:5px}`;
   let result = null, commentResult = null, commentGroups = [], controller = null, working = false, externalBusy = false, scopeRevision = 0, scopeKey = '', copyTimer = 0, projectRows = [], contextCache = null;
   const setStatus = message => { $('status').textContent = message; callbacks.onStatus?.(message); };
   const percent = value => typeof value === 'number' ? `${(value * 100).toFixed(2)}%` : '—';
@@ -1783,9 +1781,16 @@ function mountReviewTools(container, callbacks = {}) {
     $('commentSummary').textContent = `${commentResult.projects.length} 个项目 · ${commentResult.summaries.length} 个有评论的任务 · ${commentGroups.length} 组标注员 · ${commentResult.comments.length} 条评论（全部时间）。${commentGroups.length > 200 ? '页面显示前 200 组，导出包含全部。' : ''}`;
     for (const person of commentGroups.slice(0, 200)) {
       const tr = document.createElement('tr');
-      for (const value of [`${person.project_name || '项目'}（${person.project_id}）`, person.annotator, person.task_count, person.comment_count, person.status, person.workspace_name]) {
-        const td = document.createElement('td'); td.textContent = String(value); tr.append(td);
-      }
+      const project=document.createElement('td');project.textContent=person.project_id;project.title=`${person.workspace_name} / ${person.project_name}`;
+      const annotator=document.createElement('td'),name=document.createElement('span'),copy=document.createElement('button');
+      name.dataset.commentAnnotator='';name.textContent=person.annotator;
+      copy.type='button';copy.className='comment-copy';copy.dataset.commentCopy=person.project_id;copy.textContent='复制此人评论';copy.setAttribute('aria-label',`复制${person.annotator}的评论（项目 ${person.project_id}）`);
+      copy.addEventListener('click',async()=>{try{const text=Comments.commentForwardText(person);if(typeof GM_setClipboard==='function')GM_setClipboard(text,'text');else await navigator.clipboard.writeText(text);setStatus(`已复制项目 ${person.project_id} / ${person.annotator} 的评论，可直接发送。`);}catch{setStatus('复制失败，请导出评论 Excel 后复制“合并评论”内容。');}});
+      annotator.append(name,copy);
+      if(person.status!=='已读取'){const review=document.createElement('span');review.className='comment-review';review.textContent='待核对';annotator.append(review);}
+      const count=document.createElement('td');count.textContent=person.task_count;
+      const content=document.createElement('td'),text=document.createElement('pre');text.className='comment-text';text.textContent=person.merged_comments || '（暂无评论内容，请核对读取结果）';content.append(text);
+      tr.append(project,annotator,count,content);
       $('commentBody').append(tr);
     }
     $('commentWarning').hidden = !commentsNeedReview();
