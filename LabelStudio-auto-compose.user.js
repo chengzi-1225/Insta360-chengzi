@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Label Studio 自动构图（以主体为中心）
 // @namespace    https://label.insta360.com/
-// @version      2.11.2
-// @description  仅提示画面边缘人头，绿色虚线检查；保留ID倍率、清理撤销与自动构图
+// @version      2.12.0
+// @description  主体自动构图、连续新增比例、可选数字快捷键、删除主体及专属比例并可撤销；保留边缘人头与ID倍率
 // @author       chengzi
 // @match        https://label.insta360.com/*
 // @grant        none
@@ -10,39 +10,6 @@
 // @updateURL    https://raw.githubusercontent.com/chengzi-1225/Insta360-chengzi/main/LabelStudio-auto-compose.user.js
 // @run-at       document-idle
 // ==/UserScript==
-
-/* =====================================================================
- *  Label Studio 自动构图 v2.4
- *  ---------------------------------------------------------------------
- *  工作方式：读取当前标注中 subject_tool 的主体框 → 用 canvas 分析原图像素
- *  得到「哪一侧空旷 / 人物朝向 / 地平线 / 头部位置」→ compose-core.js 据此
- *  判断构图方式与各比例裁剪框 → 直接写回 Label Studio 的 annotation 数据模型
- *  （走官方 createResult，会产生正常的撤销历史，不自动提交/通过）。
- *
- *  v2 相对 v1 的关键变化：
- *   · 三分法必须有方向性依据（朝向 / 一侧空旷），没有依据就退回居中；
- *   · 允许「切人不切头」：装不下时优先切下半身，头部是硬保护区；
- *   · 新增「大特写」「低地平线」两种构图方式。
- *
- *  依赖：compose-core.js 与 scene-analyze.js 已内联在本文件下方。
- *  v2.4：主体单选/多选、按主体补充缺失比例、新增框高亮及独立撤销记录；
- *  自动构图统一比较标准/更紧/更松候选，优先保住完整主体并兼顾景物。
- *  v2.5.3：按当前主体检查缺失，原生列表精确高亮新写入框，多主体互不混算。
- *  v2.6.0：无人场景按选中比例框或已有框共同中心补齐，无框时整图居中。
- *  v2.6.1：写入后关闭实时预览，并在新增比例行显示后自动点击、滚动定位。
- *  v2.6.2：写入只暂停当前图的预览，打开页面或切换下一张时恢复写入前预览。
- *  v2.6.4：以2.6.2为基础，新框倍率最高3.2x；修复自动点击后反而取消选中。
- *  v2.6.5：批量写入等原生建框选择完成后，再点击首个新增比例，保留全部新增高亮。
- *  v2.7.0：增加点击识别主体，浏览器内检测人物或主要物体，主体框去重、定位和撤销。
- *  v2.8.0：改用实例轮廓模型，分块补漏和局部复检补足可见头手脚，保留原框边界。
- *  v2.9.0：增加图片点选主体，局部放大补漏；自动识别按需复检，同图重复识别复用结果。
- *  v2.9.1：有效图片后台准备点选模型，连续点选复用可靠局部候选，减少点击后的等待。
- *  v2.10.0：显示现有框倍率，按主体与比例一键清理相近倍率，保留最小倍率并可整批撤销。
- *  v2.10.1：倍率移至原生ID旁，差值、清理与撤销移至ID操作区，隐藏浮窗仍可使用。
- *  v2.11.0：ID区增加人头检测开关，绿色虚线提示旁人人头，支持边缘裁切、开关记忆和局部补查。
- *  v2.11.1：人头提示限定画面外圈5%，原图与预览分别判断，中央人头不显示提示。
- *  v2.11.2：边缘范围放宽至10%，取消静止时高频布局，拖框暂停识别，普通裁切复用缓存。
- * ===================================================================== */
 
 (function () {
   'use strict';
@@ -52,9 +19,18 @@
    * =================================================================== */
 
   if (window.__LS_AUTO_COMPOSE__) {
-    try { window.__LS_AUTO_COMPOSE__.CropZoom?.stop(); } catch (e) {}
-    try { window.__LS_AUTO_COMPOSE__.HeadHints?.stop(); } catch (e) {}
-    try { window.__LS_AUTO_COMPOSE__.panel && window.__LS_AUTO_COMPOSE__.panel.remove(); } catch (e) {}
+    const previous = window.__LS_AUTO_COMPOSE__;
+    if (typeof previous.destroy === 'function') previous.destroy();
+    else {
+      try { previous.CropZoom?.stop(); previous.HeadHints?.stop(); previous.SubjectPicker?.stop(); } catch (e) {}
+      try { previous.panel?.remove(); document.querySelectorAll('.lsac-toggle').forEach(el => el.remove()); } catch (e) {}
+    }
+  }
+  const cleanups = [];
+  const heldNumbers = new Set();
+  function listen(target, type, handler, options) {
+    target.addEventListener(type, handler, options);
+    cleanups.push(() => target.removeEventListener(type, handler, options));
   }
   // 旧版「比例齐全度浮窗」还在跑的话它会重复渲染一套状态，提示一次即可
   const RATIO_PANEL_ALIVE = () => !!window.__LS_RATIO_COVERAGE_ACTIVE ||
@@ -93,13 +69,14 @@
         const ok = window.Htx && window.Htx.annotationStore &&
           window.Htx.annotationStore.annotations &&
           window.Htx.annotationStore.annotations.length > 0;
+        if (STATE.destroyed) return false;
         if (ok) return true;
         await sleep(200);
       }
       return false;
     },
 
-    store() { return window.Htx.annotationStore; },
+    store() { return window.Htx?.annotationStore; },
 
     annotation() {
       const s = this.store();
@@ -341,6 +318,9 @@
           an.__lsacHooked = true;
         } catch (e2) { /* 挂不上就走主路径 */ }
       }
+      if (an.createResult === wrapper) cleanups.push(() => {
+        try { if (an.createResult === wrapper) { an.createResult = orig; delete an.__lsacHooked; } } catch (e) {}
+      });
     },
 
     /** 照着手动画框时记下的参数复制一个新框 */
@@ -406,8 +386,8 @@
       const actualControlName = nameOf(ctl) || controlName;
       const obj = (s.names && s.names.get(this.imageName())) || this.imageName();
 
-      const area = { x: box.x, y: box.y, width: box.w, height: box.h, rotation: 0 };
-      const value = { ...area, coordstype: 'perc', rectanglelabels: [labelValue] };
+      const area = { x: box.x, y: box.y, width: box.w, height: box.h, rotation: num(box.rotation) };
+      const value = { ...area, coordstype: 'perc', rectanglelabels: Array.isArray(labelValue) ? [...labelValue] : [labelValue] };
       const before = this.regionList(an).length;
       const created = () => {
         const list = this.regionList(an);
@@ -489,8 +469,11 @@
     },
 
     /** 删除一个区域 */
-    removeRegion(region) {
-      try { region.deleteRegion(); return true; } catch (e) { return false; }
+    removeRegion(region, annot) {
+      const an = annot || this.annotation();
+      if (!this.regionList(an).includes(region)) return false;
+      try { region.deleteRegion(); } catch (e) { /* 删除后报错也以实际结果为准 */ }
+      return !this.regionList(an).includes(region);
     },
 
     /**
@@ -611,7 +594,7 @@
       }finally{clearTimeout(timer);}
     },
     async prime() {
-      if(this.model||this.loading||this.warmupAttempted||STATE.busy||STATE.hidden||document.hidden)return null;
+      if(STATE.destroyed||this.model||this.loading||this.warmupAttempted||STATE.busy||STATE.hidden||document.hidden)return null;
       try {
         const annotation=LS.annotation(),control=LS.store()?.names?.get(LS.imageName());
         const image=control?.imageRef?.isConnected?control.imageRef:LS._imgEl();
@@ -939,7 +922,7 @@
     active:false,session:0,layer:null,timer:0,context:null,
     current() {
       const c=this.context;
-      try{return !!c&&LS.annotation()===c.annotation&&taskId()===c.task&&LS.imageSrc()===c.src&&
+      try{return !STATE.destroyed&&!!c&&LS.annotation()===c.annotation&&taskId()===c.task&&LS.imageSrc()===c.src&&
         LS.imageSize().width===c.width&&LS.imageSize().height===c.height&&c.annotation.readonly!==true;}catch(e){return false;}
     },
     geometry() {
@@ -984,7 +967,7 @@
       Object.assign(this.layer.style,{display:'block',left:g.left+'px',top:g.top+'px',width:g.width+'px',height:g.height+'px'});
     },
     start() {
-      if(STATE.busy||this.active)return;
+      if(STATE.destroyed||STATE.busy||this.active)return;
       refreshSubjects();const annotation=LS.annotation();
       if(!annotation||annotation.readonly===true||!LS.controlFor('subject_tool',annotation))return info('<span class="lsac-warn">请打开可编辑、带主体工具的图片任务。</span>',false);
       try{
@@ -1021,7 +1004,7 @@
   };
 
   async function detectSubjects(options={}) {
-    if (STATE.busy) return;
+    if (STATE.destroyed || STATE.busy) return;
     const point=options?.point;
     if(!point)SubjectPicker.stop();
     refreshSubjects();
@@ -1036,7 +1019,7 @@
     try {
       const task=taskId(),src=LS.imageSrc(),signature=subjectSignature(an),size=LS.imageSize();
       const current=()=>{
-        try {return LS.annotation()===an&&taskId()===task&&LS.imageSrc()===src&&
+        try {return !STATE.destroyed&&LS.annotation()===an&&taskId()===task&&LS.imageSrc()===src&&
           LS.imageSize().width===size.width&&LS.imageSize().height===size.height;}
         catch(e){return false;}
       };
@@ -1062,6 +1045,7 @@
       const old=LS.subjectEntries(an),created=[],failures=[];
       const targets=boxes.filter(box=>!old.some(previous=>SubjectDetector.same(previous,box)));
       for (const box of targets) {
+        if (!current() || !canEdit(an)) break;
         try {
           const region=LS.writeCrop('subject_tool','主体',box,an);
           created.push({region,crop:{fromName:'subject_tool',label:'主体',box}});
@@ -1105,7 +1089,7 @@
     Object.keys(value).forEach(k => {
       if (/labels$/i.test(k) && k !== key && Array.isArray(value[k]) && value[k].length) value[k] = null;
     });
-    value[key] = [label];
+    value[key] = Array.isArray(label) ? [...label] : [label];
     return key;
   }
 
@@ -3032,6 +3016,8 @@
     multi: false,     // 多构图：同一比例给多个方案
     autoPreview: true,// 改任何设置后自动重算预览
     autoPreviewPreference: true, // 用户的开关偏好；本图写入后的暂停不保存成永久关闭
+    numericShortcuts: false,
+    destroyed: false,
     showZoom: true,
     headHints: false,
     headIncludeMain: false,
@@ -3082,9 +3068,9 @@
       p = raw ? (JSON.parse(raw) || {}) : {};
     } catch (e) { p = {}; }
     try {
-      if (Array.isArray(p.aspects) && p.aspects.length) {
+      if (Array.isArray(p.aspects)) {
         const keep = p.aspects.filter(k => ASPECT_DEFS.some(a => a.key === k));
-        if (keep.length) STATE.aspects = new Set(keep);
+        STATE.aspects = new Set(keep);
       }
       if (MODES.indexOf(p.mode) >= 0) STATE.mode = p.mode;
       if (STRATEGIES.some(s => s.key === p.strategy)) STATE.strategy = p.strategy;
@@ -3094,6 +3080,7 @@
       }
       if (typeof p.scene === 'boolean') STATE.scene = p.scene;
       if (typeof p.multi === 'boolean') STATE.multi = p.multi;
+      if (typeof p.numericShortcuts === 'boolean') STATE.numericShortcuts = p.numericShortcuts;
       if (typeof p.showZoom === 'boolean') STATE.showZoom = p.showZoom;
       if (typeof p.headHints === 'boolean') STATE.headHints = p.headHints;
       if (typeof p.headIncludeMain === 'boolean') STATE.headIncludeMain = p.headIncludeMain;
@@ -3135,6 +3122,7 @@
         replace: STATE.replace,
         scene: STATE.scene,
         multi: STATE.multi,
+        numericShortcuts: STATE.numericShortcuts,
         showZoom: STATE.showZoom,
         headHints: STATE.headHints,
         headIncludeMain: STATE.headIncludeMain,
@@ -3236,6 +3224,8 @@
   .lsac-chips{display:grid;gap:4px}
   .lsac-chips.modes{grid-template-columns:repeat(3,1fr)}
   .lsac-chips.aspects{grid-template-columns:repeat(5,1fr)}
+  .lsac-aspect-option{display:flex;flex-direction:column;align-items:stretch;gap:4px;min-width:0}
+  .lsac-aspect-option input{align-self:center;margin:0;accent-color:#1f883d;cursor:pointer}
   .lsac-chip{border:1px solid #d0d7de;background:#fff;border-radius:6px;
     font:inherit;font-size:11px;cursor:pointer;color:#24292f;transition:border-color .12s,background .12s;padding:0}
   .lsac-chip:hover{border-color:#8c959f;background:#f6f8fa}
@@ -3372,6 +3362,7 @@
     const style = document.createElement('style');
     style.textContent = CSS;
     document.head.appendChild(style);
+    cleanups.push(() => style.remove());
 
     const el = document.createElement('div');
     el.className = 'lsac-panel';
@@ -3415,11 +3406,13 @@
           <span class="lsac-subject-scope" data-subject-scope></span>
           <span class="lsac-added-summary" data-added-summary aria-live="polite"></span>
           <div class="lsac-chips aspects">
-            ${ASPECT_DEFS.map(a => `<button class="lsac-chip aspect" data-aspect="${a.key}"
-              title="左键：点红格补这一个 / 其它格切换是否写入；右键只选它"><span class="lb">${a.label}</span><span class="n" data-count="${a.name}"></span></button>`).join('')}
+            ${ASPECT_DEFS.map(a => `<div class="lsac-aspect-option"><button class="lsac-chip aspect" data-aspect="${a.key}"
+              title="点击新增一个${a.label}比例框；右键仅勾选此比例"><span class="lb">${a.label}</span><span class="n" data-count="${a.name}"></span></button><input type="checkbox" data-required-aspect="${a.key}" aria-label="整轮包含${a.label}" title="勾选后整轮包含${a.label}"></div>`).join('')}
           </div>
-          <div class="lsac-hint">绿=已有 · 红=缺（点一下补这一个）· 灰=本次不写</div>
+          <div class="lsac-hint">点比例始终新增一个 · 勾选决定整轮范围<br>绿=已有 · 红=缺 · 灰=整轮不包含</div>
           <div class="lsac-hint">新框倍率 ≤${MAX_CROP_ZOOM}x</div>
+          <div class="lsac-row"><button class="lsac-btn mini" data-act="add-subject">新增主体</button><button class="lsac-btn mini" data-act="append-round">新增一轮勾选比例</button></div>
+          <button class="lsac-btn mini danger" style="width:100%;margin-top:6px;white-space:normal" data-act="delete-subject">删除当前主体及比例框</button>
         </div>
         <div class="lsac-sec">
           <span class="lsac-lbl">写入方式</span>
@@ -3428,6 +3421,8 @@
           </div>
         </div>
         <div class="lsac-sec lsac-toggles">
+          <label class="lsac-check"><input type="checkbox" data-numeric-shortcuts> 启用数字快捷键（1–7）</label>
+          <div class="lsac-hint">1 16:9 · 2 9:16 · 3 4:3 · 4 3:4 · 5 1:1<br>6 新增主体 · 7 新增一轮勾选比例</div>
           <label class="lsac-check" title="用 canvas 分析原图像素，判断哪一侧空旷 / 朝向 / 地平线 / 头部位置">
             <input type="checkbox" class="lsac-scene"> 分析画面（决定三分法是否有依据）</label>
           <label class="lsac-check" title="同一比例给出最多 3 个不同内缩/落点的构图方案">
@@ -3461,6 +3456,7 @@
     toggle.title = '显示自动构图面板（Ctrl+Shift+L）';
     toggle.addEventListener('click', () => setHidden(false));
     document.body.appendChild(toggle);
+    cleanups.push(() => toggle.remove());
 
     // ---- 头部按钮
     el.querySelector('[data-act="collapse"]').addEventListener('click', () => setCollapsed(!STATE.collapsed));
@@ -3488,23 +3484,26 @@
       scheduleAutoPreview();
     });
 
-    // ---- 画幅比例：红格=直接补这一个；其它格=切换是否写入；右键=只选它
+    // ---- 单比例始终追加；独立勾选项控制整轮范围。
     panel.querySelectorAll('.lsac-chip.aspect').forEach(btn => {
       const key = btn.dataset.aspect;
       btn.addEventListener('contextmenu', e => {
         e.preventDefault();
         soloAspect(key);
       });
-      btn.addEventListener('click', e => {
-        if (STATE.busy) return;
-        // 灰（本次不写）→ 先选中；红（缺且要写）→ 一点就补；绿 → 取消写入
-        if (STATE.aspects.has(key) && isMissing(key) && !e.shiftKey) {
-          fillOne(key);
-          return;
-        }
-        toggleAspect(key);
-      });
+      btn.addEventListener('click', () => appendOne(key));
     });
+    panel.querySelectorAll('[data-required-aspect]').forEach(input => input.addEventListener('change', () => {
+      if (input.checked) STATE.aspects.add(input.dataset.requiredAspect);
+      else STATE.aspects.delete(input.dataset.requiredAspect);
+      STATE.last = null; syncAspects(); savePrefs(); scheduleAutoPreview();
+    }));
+    panel.querySelector('[data-numeric-shortcuts]').addEventListener('change', e => {
+      STATE.numericShortcuts = e.target.checked; heldNumbers.clear(); savePrefs();
+    });
+    panel.querySelector('[data-act="add-subject"]').addEventListener('click', addSubject);
+    panel.querySelector('[data-act="append-round"]').addEventListener('click', () => run('apply', { strategy: 'append' }));
+    panel.querySelector('[data-act="delete-subject"]').addEventListener('click', deleteCurrentSubject);
 
     // ---- 全选/全不选
     panel.querySelector('[data-act="all-aspect"]').addEventListener('click', () => toggleAllAspects());
@@ -3597,6 +3596,7 @@
     panel.querySelector('.lsac-scene').checked = STATE.scene;
     panel.querySelector('.lsac-multi').checked = STATE.multi;
     panel.querySelector('.lsac-auto').checked = STATE.autoPreview;
+    panel.querySelector('[data-numeric-shortcuts]').checked = STATE.numericShortcuts;
     syncStrategy();
     syncMode();
     syncAspects();
@@ -3609,11 +3609,13 @@
       rememberPanelPos();
       savePrefs();
     };
-    window.addEventListener('resize', resizeViewport, { passive: true });
-    if (window.visualViewport) window.visualViewport.addEventListener('resize', resizeViewport, { passive: true });
+    listen(window, 'resize', resizeViewport, { passive: true });
+    if (window.visualViewport) listen(window.visualViewport, 'resize', resizeViewport, { passive: true });
 
     // ---- 快捷键（输入框内不触发）
-    document.addEventListener('keydown', handleHotkey, true);
+    listen(document, 'keydown', handleHotkey, true);
+    listen(document, 'keyup', releaseHotkey, true);
+    listen(window, 'blur', () => heldNumbers.clear());
 
     return panel;
   }
@@ -3624,20 +3626,22 @@
     const tag = (el.tagName || '').toLowerCase();
     if (tag === 'input' || tag === 'textarea' || tag === 'select') return true;
     if (el.isContentEditable) return true;
-    return !!(el.closest && el.closest('[contenteditable="true"],.lsf-textarea,input,textarea'));
+    return !!(el.closest && el.closest('[contenteditable]:not([contenteditable="false"]),[role="textbox"],[role="combobox"],[role="spinbutton"],.lsf-textarea,input,textarea,select'));
   }
 
   function handleHotkey(e) {
-    if (!panel || STATE.hidden) return;
+    if (!panel || STATE.destroyed) return;
     if (e.ctrlKey && e.shiftKey && (e.key === 'L' || e.key === 'l')) {
       e.preventDefault();
       setHidden(!STATE.hidden);
       return;
     }
+    if (STATE.hidden) return;
     if (e.key === 'Escape' && SubjectPicker.active) {
       e.preventDefault();e.stopImmediatePropagation();SubjectPicker.stop(true);return;
     }
-    if (isTyping(e.target) || (e.target.closest && e.target.closest('[role="scrollbar"]'))) return;
+    if (e.isComposing || e.keyCode === 229 || isTyping(e.target) || isTyping(document.activeElement) ||
+        (e.target.closest && e.target.closest('[role="scrollbar"]'))) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
 
     const key = String(e.key || '');
@@ -3665,13 +3669,21 @@
       scheduleAutoPreview();
       return;
     }
-    if (/^[1-5]$/.test(key)) {
-      const def = ASPECT_DEFS[Number(key) - 1];
-      if (!def) return;
-      e.preventDefault();
-      if (STATE.aspects.has(def.key) && isMissing(def.key)) fillOne(def.key);
-      else toggleAspect(def.key);
+    if (/^[1-7]$/.test(key) && STATE.numericShortcuts && !e.shiftKey) {
+      e.preventDefault(); e.stopImmediatePropagation();
+      if (e.repeat || heldNumbers.has(key)) return;
+      heldNumbers.add(key);
+      if (STATE.busy || !canEdit(LS.annotation())) return;
+      if (key === '6') addSubject();
+      else if (key === '7') run('apply', { strategy: 'append' });
+      else appendOne(ASPECT_DEFS[Number(key) - 1].key);
     }
+  }
+
+  function releaseHotkey(e) {
+    const key = String(e.key || '').match(/^[1-7]$/)?.[0] || String(e.code || '').match(/^(?:Digit|Numpad)([1-7])$/)?.[1];
+    if (!heldNumbers.delete(key)) return;
+    if (STATE.numericShortcuts && !STATE.destroyed) { e.preventDefault(); e.stopImmediatePropagation(); }
   }
 
   let panel = null;
@@ -3704,10 +3716,9 @@
       const cnt = btn.querySelector('.n');
       if (cnt) cnt.textContent = n > 1 ? n + '个' : '';
       const scope = LS.subjectEntries().length ? '当前主体' : '当前图片';
-      btn.title = isMiss
-        ? ((comp.otherByKey || {})[key] ? '其他主体已有此比例，当前主体仍缺 · 点一下补一个' : scope + '缺这个比例 · 点一下补一个')
-        : scope + '已到位 · 点一下切换是否写入';
+      btn.title = scope + (isMiss ? '缺这个比例' : '已有这个比例') + ' · 点击再新增一个；右键仅勾选此比例';
     });
+    panel.querySelectorAll('[data-required-aspect]').forEach(input => { input.checked = STATE.aspects.has(input.dataset.requiredAspect); });
     syncCompletenessUI(comp);
     const all = STATE.aspects.size === ASPECT_DEFS.length;
     const r = panel.querySelector('[data-act="all-aspect"]');
@@ -3817,17 +3828,18 @@
 
   /** 改任何设置后自动重算预览（关掉实时预览就什么都不做） */
   function scheduleAutoPreview(delay) {
-    if (!STATE.autoPreview || STATE.hidden || SubjectPicker.active) return;
+    if (STATE.destroyed || !STATE.autoPreview || STATE.hidden || SubjectPicker.active) return;
     if (STATE.previewTimer) clearTimeout(STATE.previewTimer);
     STATE.previewTimer = setTimeout(() => {
       STATE.previewTimer = 0;
-      if (!STATE.autoPreview || STATE.busy || SubjectPicker.active) return;
+      if (STATE.destroyed || !STATE.autoPreview || STATE.busy || SubjectPicker.active) return;
       run('preview', { auto: true });
     }, delay == null ? 320 : delay);
   }
 
   /** 点红色比例格 = 只补这一个比例，立刻写入 */
   async function fillOne(key) {
+    if (STATE.destroyed) return;
     if (!ASPECT_DEFS.some(a => a.key === key)) return;
     const entries = refreshSubjects();
     if (entries.length && !STATE.subjectIds.size) {
@@ -3837,9 +3849,162 @@
     await run('apply', { only: key, strategy: 'fill' });
   }
 
+  function appendOne(key) {
+    if (!ASPECT_DEFS.some(a => a.key === key)) return;
+    return run('apply', { only: key, strategy: 'append' });
+  }
+
+  function canEdit(an) {
+    return !!an && !STATE.destroyed && !CropZoom.readOnly(an) && !CropZoom.drawing(an) && !an.history?.isFrozen &&
+      !window.__ZOOM_DEDUP?.isRunning?.() && !window.__REGION_DELETE?.isRunning?.() && !window.__CLEAR_TAGS?.isRunning?.();
+  }
+
+  /** 新主体沿用已选主体；无主体时参考当前比例框的中心，之后可手动拖动调整。 */
+  function addSubject() {
+    if (STATE.destroyed || STATE.busy) return;
+    refreshSubjects();
+    const an = LS.annotation(), originalTask = taskId();
+    if (!canEdit(an)) return info('<span class="lsac-warn">请在可编辑且未绘制时新增主体。</span>', false);
+    const control = LS.controlFor('subject_tool', an);
+    if (!control) return info('<span class="lsac-warn">当前项目没有主体标注工具。</span>', false);
+    SubjectPicker.stop(); setAutoPreview(false, { remember: false }); setBusy(true);
+    try {
+      const entries = LS.subjectEntries(an), nativeIds = new Set(LS.selectedSubjectIds(an));
+      const chosen = entries.filter(s => STATE.subjectIds.has(s.id));
+      const source = chosen.find(s => nativeIds.has(s.id)) || chosen[0] || entries.find(s => nativeIds.has(s.id));
+      let box, labels;
+      if (source) {
+        box = { x: source.x, y: source.y, w: source.w, h: source.h, rotation: num(source.region.rotation) };
+        labels = source.labels.length ? [...source.labels] : ['主体'];
+      } else {
+        const refs = referenceContext(an).references;
+        const ref = refs[0];
+        const w = ref ? Math.min(30, ref.w * .6) : 20, h = ref ? Math.min(50, ref.h * .8) : 40;
+        const cx = ref ? ref.x + ref.w / 2 : 50, cy = ref ? ref.y + ref.h / 2 : 50;
+        box = { x: Math.max(0, Math.min(100 - w, cx - w / 2)), y: Math.max(0, Math.min(100 - h, cy - h / 2)), w, h };
+        const child = [...(control.children || [])].find(node => typeof node.value === 'string');
+        labels = [child?.value || '主体'];
+      }
+      const region = LS.writeCrop('subject_tool', labels, box, an);
+      if (STATE.destroyed || LS.annotation() !== an || taskId() !== originalTask) return;
+      const created = [{ region, crop: { fromName: 'subject_tool', label: labels[0], box } }];
+      const rec = { kind: 'subjects', created, removed: [], annotation: an, taskId: originalTask };
+      STATE.undoStack.push(rec); if (STATE.undoStack.length > 5) STATE.undoStack.shift(); STATE.undo = rec;
+      clearAddedHighlights(); refreshSubjects();
+      STATE.subjectIds = new Set([String(region.id)]); STATE.last = null; STATE.pick = {};
+      renderSubjects(); STATE.written = created; watchWrittenRows(); focusNewRegions(created); refreshCounts();
+      info('<span class="lsac-ok">已新增主体，可拖动调整位置；点比例或新增一轮生成构图框。</span>', true);
+      return region;
+    } catch (e) { info('<span class="lsac-warn">' + esc(e.message || e) + '</span>', false); }
+    finally { setBusy(false); }
+  }
+
+  function captureRegion(region, serialized) {
+    const id = String(region.id);
+    const ids = new Set([region.id, region.cleanId, id.split('#')[0]].filter(v => v != null).map(String));
+    const results = serialized.filter(result => result.type !== 'relation' && ids.has(String(result.id)));
+    if (!results.length) throw new Error('无法保存框的完整结果，本次未删除');
+    const links = STATE.undoStack.flatMap(record => (record.created || []).filter(item => item.region === region).map(item => ({ record, item })));
+    return { regionId: id, results: JSON.parse(JSON.stringify(results)),
+      binding: STATE.subjectBindings.get(id), generatedReference: STATE.referenceGeneratedIds.has(id), links };
+  }
+
+  function regionStamp(region) {
+    return JSON.stringify([region.x, region.y, region.width, region.height, region.rotation, LS.regionLabelsOf(region).labels]);
+  }
+
+  /** 核对原结果的所有已保存字段，不能只凭相同ID就消耗撤销记录。 */
+  function containsSnapshot(actual, expected) {
+    if (typeof expected === 'number') return typeof actual === 'number' && Math.abs(actual - expected) <= 1e-6;
+    if (Array.isArray(expected)) return Array.isArray(actual) && actual.length === expected.length && expected.every((value, i) => containsSnapshot(actual[i], value));
+    if (expected && typeof expected === 'object') return !!actual && Object.keys(expected).every(key => containsSnapshot(actual[key], expected[key]));
+    return actual === expected;
+  }
+
+  /** 显式归属和真实覆盖共同决定保护范围，其他主体及共用框始终保留。 */
+  function subjectDeletionPlan() {
+    const an = LS.annotation(), subjects = LS.subjectEntries(an), selected = subjects.filter(s => STATE.subjectIds.has(s.id));
+    const others = subjects.filter(s => !STATE.subjectIds.has(s.id));
+    const crops = [], seen = new Set();
+    ASPECT_DEFS.forEach(a => LS.readRegions(a.name, an).forEach(crop => {
+      if (seen.has(crop.region)) return; seen.add(crop.region);
+      const binding = STATE.subjectBindings.get(String(crop.region.id));
+      const validBinding = binding && sameFraming(crop, binding.box) && binding.subjects.every(s => subjects.some(current => current.id === s.id && sameFraming(current, s)));
+      const owns = validBinding ? binding.subjects.some(s => STATE.subjectIds.has(s.id)) : selected.some(s => matchesSubjects(crop, [s]));
+      const shared = (validBinding && binding.subjects.some(s => !STATE.subjectIds.has(s.id))) || others.some(s => matchesSubjects({ ...crop, region: null }, [s]));
+      if (owns && !shared) crops.push(crop.region);
+    }));
+    const targets = [...crops, ...selected.map(s => s.region)];
+    let reason = '';
+    if (STATE.destroyed || STATE.busy) reason = '正在处理，请稍候';
+    else if (!canEdit(an)) reason = '请在可编辑且未绘制时删除';
+    else if (!selected.length) reason = '先勾选要删除的主体';
+    else if (typeof an.serializeAnnotation !== 'function' || typeof an.deserializeResults !== 'function') reason = '当前页面不支持完整撤销，暂不删除';
+    else if (targets.some(r => CropZoom.readOnly(r) || typeof r.deleteRegion !== 'function')) reason = '当前主体或专属比例框已锁定，暂不删除';
+    return { an, targets, selected, reason };
+  }
+
+  function syncSubjectActions() {
+    if (!panel || STATE.destroyed) return;
+    const button = panel.querySelector('[data-act="delete-subject"]');
+    if (button) {
+      const plan = subjectDeletionPlan();
+      button.disabled = !!plan.reason;
+      button.title = plan.reason || `删除 ${plan.selected.length} 个主体及 ${plan.targets.length - plan.selected.length} 个专属比例框，可撤销；共用框保留`;
+    }
+    const add = panel.querySelector('[data-act="add-subject"]');
+    if (add) add.disabled = STATE.busy || !canEdit(LS.annotation()) || !LS.controlFor('subject_tool');
+  }
+
+  async function deleteCurrentSubject() {
+    if (STATE.destroyed || STATE.busy) return 0;
+    refreshSubjects();
+    const plan = subjectDeletionPlan();
+    if (plan.reason) { info('<span class="lsac-warn">' + esc(plan.reason) + '</span>', false); return 0; }
+    const { an, targets } = plan, originalTask = taskId(), route = location.href;
+    let serialized, prepared;
+    try {
+      serialized = an.serializeAnnotation();
+      prepared = targets.map(region => ({ region, snapshot: captureRegion(region, serialized), signature: regionStamp(region) }));
+    } catch (e) { info('<span class="lsac-warn">' + esc(e.message || e) + '</span>', false); return 0; }
+    const removed = [], history = an.history, lock = 'lsac-subject-delete';
+    const current = () => !STATE.destroyed && LS.annotation() === an && taskId() === originalTask && location.href === route;
+    const originalSubjects = LS.subjectEntries(an), deletedSubjects = new Set();
+    const expectedSignature = () => originalSubjects.filter(s => !deletedSubjects.has(s.region)).map(s => [s.id, s.x, s.y, s.w, s.h].join(':')).join('|');
+    let frozen = false, stopped = false;
+    SubjectPicker.stop(); setAutoPreview(false, { remember: false }); clearPreview(); setBusy(true);
+    try {
+      if (typeof history?.freeze === 'function' && typeof history?.unfreeze === 'function') {
+        try { history.freeze(lock); frozen = true; }
+        catch (e) { frozen = history.isFrozen === true; throw e; }
+      }
+      for (const { region, snapshot, signature } of prepared) {
+        if (!current() || CropZoom.readOnly(an) || CropZoom.drawing(an) || CropZoom.readOnly(region) ||
+            subjectSignature(an) !== expectedSignature() || !LS.regionList(an).includes(region) || regionStamp(region) !== signature) { stopped = true; break; }
+        try { await region.deleteRegion(); } catch (e) { /* 以下实际区域列表决定是否成功 */ }
+        if (LS.regionList(an).includes(region)) { stopped = true; break; }
+        removed.push(snapshot);
+        if (originalSubjects.some(s => s.region === region)) deletedSubjects.add(region);
+      }
+    } catch (e) { stopped = true;
+    } finally {
+      try { if (frozen) history.unfreeze(lock); } catch (e) { stopped = true; }
+      if (removed.length && current()) {
+        const ids = new Set(removed.flatMap(snapshot => snapshot.results.map(result => String(result.id))));
+        const relations = serialized.filter(result => result.type === 'relation' && (ids.has(String(result.from_id)) || ids.has(String(result.to_id))));
+        const rec = { kind: 'subject-delete', created: [], removed, relations, annotation: an, taskId: originalTask, subjectIds: plan.selected.map(s => s.id) };
+        STATE.undoStack.push(rec); if (STATE.undoStack.length > 5) STATE.undoStack.shift(); STATE.undo = rec;
+      }
+      setBusy(false);
+      if (!STATE.destroyed) { clearAddedHighlights(); STATE.last = null; refreshCounts(); }
+    }
+    if (current()) info(`<span class="${stopped ? 'lsac-warn' : 'lsac-ok'}">${removed.length ? `已删除 ${removed.length} 个主体及专属比例框，可撤销。` : '未删除框。'}${stopped ? '操作未完成，已停止；未完成的主体保留。' : '其他主体和共用框已保留。'}</span>`, !stopped);
+    return removed.length;
+  }
+
   /** 刷新比例齐全度 + 每个比例已有的框数 */
   function refreshCounts(manual) {
-    if (!panel) return;
+    if (!panel || STATE.destroyed) return;
     refreshSubjects();
     const an = LS.annotation();
     if (!an) return;
@@ -3868,6 +4033,7 @@
     syncAddedSummary(addedNames);
     syncWrittenRows();
     CropZoom.refresh();
+    syncSubjectActions();
 
     if (manual) {
       const scope = LS.subjectEntries(an).length ? '当前主体' : '当前图片';
@@ -4253,7 +4419,7 @@
       undo.title = record ? record.kind === 'zoom-cleanup' ? '撤销上次清理，整批恢复原框' : '撤销上次写入' : '没有可撤销的记录';
     },
     async run() {
-      if (STATE.busy) return 0;
+      if (STATE.destroyed || STATE.busy || this.stopped) return 0;
       refreshSubjects();
       const current = this.plan();
       if (current.reason) { info(`<span class="lsac-warn">${esc(current.reason)}</span>`,false); return 0; }
@@ -4278,7 +4444,7 @@
         if (typeof history?.freeze === 'function' && typeof history?.unfreeze === 'function') { history.freeze(lock); frozen = true; }
         for (const row of prepared) {
           const all = LS.regionList(an);
-          if (LS.annotation() !== an || taskId() !== originalTask || location.href !== route || this.readOnly(an) || this.drawing(an) ||
+          if (STATE.destroyed || this.stopped || LS.annotation() !== an || taskId() !== originalTask || location.href !== route || this.readOnly(an) || this.drawing(an) ||
               !all.includes(row.region) || !all.includes(row.keeper.region) || this.readOnly(row.region) || this.readOnly(row.keeper.region) ||
               this.measure(row.region)?.signature !== row.signature || this.measure(row.keeper.region)?.signature !== row.keeper.signature) { stopped = true; break; }
           try { await row.region.deleteRegion(); }
@@ -4288,7 +4454,7 @@
       } catch (e) { error = e; }
       finally {
         try { if (frozen) history.unfreeze(lock); } catch (e) { error ||= e; }
-        if (removed.length && LS.annotation() === an && taskId() === originalTask) {
+        if (!STATE.destroyed && removed.length && LS.annotation() === an && taskId() === originalTask) {
           const ids = new Set(removed.flatMap(snapshot => snapshot.results.map(result => String(result.id))));
           const relations = snapshots.filter(result => result.type === 'relation' && (ids.has(String(result.from_id)) || ids.has(String(result.to_id))));
           const rec = { kind: 'zoom-cleanup', created: [], removed, relations, annotation: an, taskId: originalTask };
@@ -4301,6 +4467,8 @@
     },
     restore(rec) {
       const an = rec.annotation;
+      const current = () => !STATE.destroyed && LS.annotation() === an && taskId() === rec.taskId;
+      if (!current()) return;
       if (this.readOnly(an) || this.drawing(an) || an.history?.isFrozen) { STATE.undoStack.push(rec); info('<span class="lsac-warn">请在可编辑且未绘制时撤销。</span>',false); return; }
       const pending = new Set(rec.removed), history = an.history, lock = 'lsac-zoom-restore';
       const resultKey = result => JSON.stringify([result.id,result.from_name,result.to_name,result.type,result.value?.frame,result.value?.time]);
@@ -4320,18 +4488,21 @@
       try {
         if (typeof history?.freeze === 'function' && typeof history?.unfreeze === 'function' && !history.isFrozen) { history.freeze(lock); frozen = true; }
         for (const snapshot of rec.removed) {
-          const alive = new Set(an.serializeAnnotation().map(resultKey));
-          if (snapshot.results.every(result => alive.has(resultKey(result)))) { pending.delete(snapshot); relink(snapshot); continue; }
+          if (!current() || this.readOnly(an) || this.drawing(an)) { error = true; break; }
+          const before = an.serializeAnnotation(), alive = new Set(before.map(resultKey));
+          const complete = results => snapshot.results.every(result => results.some(candidate => resultKey(candidate) === resultKey(result) && containsSnapshot(candidate, result)));
+          if (complete(before)) { pending.delete(snapshot); relink(snapshot); continue; }
           try {
             // appendResults 会重建 ID；deserializeResults 才能保留原结果身份与附加标签。
             an.deserializeResults(JSON.parse(JSON.stringify(snapshot.results.filter(result => !alive.has(resultKey(result))))));
+            if (!current()) break;
             an.updateObjects?.();
-            const after = new Set(an.serializeAnnotation().map(resultKey));
-            if (!snapshot.results.every(result => after.has(resultKey(result)))) throw new Error('未完整恢复');
+            if (!complete(an.serializeAnnotation())) throw new Error('未完整恢复');
             relink(snapshot);
             pending.delete(snapshot); restored++;
           } catch (e) { error = true; }
         }
+        if (!current() || this.readOnly(an) || this.drawing(an)) throw new Error('任务状态已变化');
         const all = an.serializeAnnotation(), ids = new Set(all.filter(result => result.type !== 'relation').map(result => String(result.id)));
         const relationKey = result => JSON.stringify([result.from_id,result.to_id,result.direction,result.labels]);
         const relations = new Set(all.filter(result => result.type === 'relation').map(relationKey));
@@ -4343,10 +4514,20 @@
       } finally {
         try { if (frozen) history.unfreeze(lock); } catch (e) { error = true; } finally { setBusy(false); }
       }
-      if (pending.size || pendingRelations.length) { rec.removed = [...pending]; rec.relations = pendingRelations; STATE.undoStack.push(rec); }
+      if (!current()) { if (!STATE.destroyed) refreshCounts(); return; }
+      if (pending.size || pendingRelations.length || rec.created?.length) { rec.removed = [...pending]; rec.relations = pendingRelations; STATE.undoStack.push(rec); }
       STATE.undo = STATE.undoStack.at(-1) || null; STATE.last = null;
       clearAddedHighlights(); clearPreview(); refreshCounts();
-      info(`<span class="${error||pending.size||pendingRelations.length?'lsac-warn':'lsac-ok'}">已还原 ${restored} 个清理框${pending.size||pendingRelations.length?'，部分未恢复，可再次撤销。':'。'}</span>`,!(error||pending.size||pendingRelations.length));
+      if (rec.kind === 'subject-delete' && rec.subjectIds?.length) {
+        const restoredIds = new Set(LS.subjectEntries(an).map(s => s.id));
+        const selected = rec.subjectIds.filter(id => restoredIds.has(id) || restoredIds.has(id.split('#')[0]));
+        if (selected.length) {
+          STATE.subjectIds = new Set(selected.map(id => restoredIds.has(id) ? id : id.split('#')[0]));
+          renderSubjects(); refreshCounts();
+        }
+      }
+      const incomplete = pending.size || pendingRelations.length || rec.created?.length;
+      info(`<span class="${error||incomplete?'lsac-warn':'lsac-ok'}">已还原 ${restored} 个${rec.kind === 'subject-delete' ? '主体及比例框' : rec.kind === 'zoom-cleanup' ? '清理框' : '旧比例框'}${incomplete?'，部分未完成，可再次撤销。':'。'}</span>`,!(error||incomplete));
     },
     watch() {
       this.stopped = false;
@@ -4459,7 +4640,7 @@
       rail.tabIndex = max < 1 ? -1 : 0;
     }
     function schedule() {
-      if (frame) return;
+      if (STATE.destroyed || frame) return;
       frame = requestAnimationFrame(() => {
         frame = 0;
         // 预览结果或主体列表变高时，面板也需要重新贴合视口。
@@ -4486,8 +4667,11 @@
       const observer = new ResizeObserver(schedule);
       observer.observe(body);
       observer.observe(rail);
+      cleanups.push(() => observer.disconnect());
     }
-    new MutationObserver(schedule).observe(body, { childList: true, subtree: true, characterData: true });
+    const observer = new MutationObserver(schedule);
+    observer.observe(body, { childList: true, subtree: true, characterData: true });
+    cleanups.push(() => { observer.disconnect(); if (frame) cancelAnimationFrame(frame); });
     rail.addEventListener('pointerdown', e => {
       if (e.button !== 0) return;
       e.preventDefault();
@@ -4606,6 +4790,7 @@
 
 
   function setBusy(b) {
+    if (STATE.destroyed) return;
     STATE.busy = b;
     if (!panel) return;
     panel.querySelectorAll('button, input, select').forEach(btn => {
@@ -4614,10 +4799,11 @@
       btn.disabled = b;
     });
     CropZoom.refresh();
+    syncSubjectActions();
   }
 
   function info(html, ok) {
-    if (!panel) return;
+    if (!panel || STATE.destroyed) return;
     const box = panel.querySelector('.lsac-info');
     box.innerHTML = html || '';
     const dot = panel.querySelector('.lsac-dot');
@@ -4640,14 +4826,14 @@
    * =================================================================== */
 
   async function run(action, opts) {
-    if (STATE.busy) return;
+    if (STATE.destroyed || STATE.busy) return;
     SubjectPicker.stop();
     const options = opts || {};
     // 写入方式：显式传入 > 上一次预览时用的 > 当前设置。
     // 关键点：预览里显示「覆盖同比例」，回车写入就必须也是覆盖，
     // 否则用户看到的和真正发生的不是一回事。
     let strategy = options.strategy;
-    if (!strategy && action !== 'supplement' && STATE.last && STATE.last.plan) {
+    if (!strategy && action !== 'supplement' && STATE.last?.preview && STATE.last.plan) {
       strategy = STATE.last.plan.strategy;
     }
     if (!strategy) {
@@ -4662,6 +4848,7 @@
       const entries = refreshSubjects();
       const annot = LS.annotation();
       if (!annot) throw new Error('没有找到当前标注');
+      if (action === 'apply' && !canEdit(annot)) throw new Error(CropZoom.readOnly(annot) ? '当前任务只读，无法写入' : '请先完成当前绘制或调整，再写入');
       const originalTaskId = taskId();
       const signature = subjectSignature(annot);
       const selection = [...STATE.subjectIds].sort().join('|');
@@ -4680,7 +4867,7 @@
       const aspects = only
         ? ASPECT_DEFS.filter(a => a.key === only)
         : ASPECT_DEFS.filter(a => STATE.aspects.has(a.key));
-      if (!aspects.length) throw new Error('还没有选要写的比例：点一下红色格子就能补这一个');
+      if (!aspects.length) throw new Error('请先勾选整轮比例，或直接点击想新增的比例');
 
       // 画面证据（像素分析）：决定三分法是否有方向依据、头部位置、地平线
       let scene = null;
@@ -4704,7 +4891,8 @@
 
       // 计算中关闭过实时预览，旧结果不能再把刚清掉的框画回来。
       // 新发起的手动预览仍可在实时预览关闭时使用。
-      if (isPreview && previewRevision !== STATE.previewRevision) return;
+      if (STATE.destroyed || (isPreview && previewRevision !== STATE.previewRevision)) return;
+      if (!isPreview && !canEdit(annot)) throw new Error('当前任务不可编辑，已停止写入');
 
       if (LS.annotation() !== annot || taskId() !== originalTaskId) {
         refreshCounts();
@@ -4775,7 +4963,7 @@
         }
       });
 
-      STATE.last = { plan, willWrite, imageSize: size, annotationId: annot.id };
+      STATE.last = { plan, willWrite, imageSize: size, annotationId: annot.id, preview: isPreview };
 
       // ---- 预览：渲染信息面板
       renderPlan(plan, willWrite, isPreview);
@@ -4806,7 +4994,18 @@
       const removed = [];
       const created = [];
       const otherSubjects = entries.filter(s => !STATE.subjectIds.has(s.id));
-      willWrite.forEach(c => {
+      const replaceSnapshots = new Map();
+      let replaceSerialized = null;
+      if (strategy === 'replace' && typeof annot.serializeAnnotation === 'function' && typeof annot.deserializeResults === 'function') {
+        replaceSerialized = annot.serializeAnnotation();
+        willWrite.flatMap(c => existing[c.fromName] || []).forEach(r => {
+          if (!CropZoom.readOnly(r.region) && !otherSubjects.some(s => matchesSubjects({ ...r, region: null }, [s]))) {
+            replaceSnapshots.set(r.region, { snapshot: captureRegion(r.region, replaceSerialized), signature: regionStamp(r.region) });
+          }
+        });
+      }
+      for (const c of willWrite) {
+        if (STATE.destroyed || LS.annotation() !== annot || taskId() !== originalTaskId || !canEdit(annot)) break;
         try {
           const box = (c.chosen || c).box;
           const area = LS.writeCrop(c.fromName, c.label, box, annot, c.key);
@@ -4818,23 +5017,31 @@
           });
           if (strategy === 'replace') {
             (existing[c.fromName] || []).forEach(r => {
-              if (otherSubjects.some(s => matchesSubjects(r, [s]))) return;
-              if (LS.removeRegion(r.region)) {
-                removed.push({
-                  fromName: c.fromName, label: (r.labels && r.labels[0]) || c.label,
-                  box: { x: r.x, y: r.y, w: r.w, h: r.h }
-                });
-              }
+              if (STATE.destroyed || LS.annotation() !== annot || taskId() !== originalTaskId || !canEdit(annot) || CropZoom.readOnly(r.region)) return;
+              if (otherSubjects.some(s => matchesSubjects({ ...r, region: null }, [s]))) return;
+              const saved = replaceSnapshots.get(r.region);
+              if (saved && saved.signature !== regionStamp(r.region)) return;
+              const snapshot = saved?.snapshot || {
+                  fromName: c.fromName, label: r.labels?.length ? [...r.labels] : c.label,
+                  box: { x: r.x, y: r.y, w: r.w, h: r.h, rotation: num(r.region.rotation) }
+              };
+              if (LS.removeRegion(r.region, annot)) removed.push(snapshot);
             });
           }
         } catch (e) {
           c.writeError = String(e && e.message || e);
         }
-      });
+      }
+
+      if (STATE.destroyed || LS.annotation() !== annot || taskId() !== originalTaskId) { if (!STATE.destroyed) refreshCounts(); return; }
 
       if (created.length || removed.length) {
         setAutoPreview(false, { remember: false });
         const rec = { created, removed, annotation: annot, taskId: originalTaskId };
+        if (replaceSerialized) {
+          const ids = new Set(removed.flatMap(snapshot => snapshot.results.map(result => String(result.id))));
+          rec.relations = replaceSerialized.filter(result => result.type === 'relation' && (ids.has(String(result.from_id)) || ids.has(String(result.to_id))));
+        }
         STATE.undo = rec;
         STATE.undoStack.push(rec);
         if (STATE.undoStack.length > 5) STATE.undoStack.shift();
@@ -5736,10 +5943,11 @@
   }
 
   function doUndo() {
-    if (STATE.busy) return;
+    if (STATE.destroyed || STATE.busy) return;
     refreshSubjects();
     const an = LS.annotation();
     if (!an) return;
+    if (!canEdit(an)) { info('<span class="lsac-warn">请在可编辑且未绘制时撤销，记录已保留。</span>', false); return; }
 
     const usable = rec => rec && rec.annotation === an && rec.taskId === taskId() &&
       ((rec.created && rec.created.length) || (rec.removed && rec.removed.length) || (rec.relations && rec.relations.length));
@@ -5754,24 +5962,34 @@
       info('<span class="lsac-warn">没有可撤销的记录了（只记录本面板写入的框，最多退 5 步）</span>', false);
       return;
     }
-    if (last.kind === 'zoom-cleanup') { CropZoom.restore(last); return; }
+    if (last.kind === 'zoom-cleanup' || last.kind === 'subject-delete') { CropZoom.restore(last); return; }
 
     const alive = new Set(LS.regionList(an));
     let del = 0, restore = 0;
 
     // 1. 删掉这次生成的框（被别处删掉的跳过）
-    (last.created || []).forEach(({ region }) => {
-      if (alive.has(region) && LS.removeRegion(region)) del++;
+    last.created = (last.created || []).filter(({ region }) => {
+      if (!alive.has(region)) return false;
+      if (!STATE.destroyed && LS.annotation() === an && taskId() === last.taskId && !CropZoom.readOnly(an) && !CropZoom.readOnly(region) && LS.removeRegion(region, an)) { del++; return false; }
+      return true;
     });
 
+    if (last.removed?.some(snapshot => snapshot.results) || last.relations?.length) { CropZoom.restore(last); return; }
+
     // 2. 覆盖模式下被删掉的旧框原样补回，否则会丢数据
-    (last.removed || []).forEach(r => {
+    last.removed = (last.removed || []).filter(r => {
+      if (STATE.destroyed || LS.annotation() !== an || taskId() !== last.taskId || !canEdit(an)) return true;
       try {
         const def = ASPECT_DEFS.find(a => a.name === r.fromName);
         LS.writeCrop(r.fromName, r.label, r.box, an, def && def.key);
         restore++;
-      } catch (e) { /* 单个失败不影响其它 */ }
+        return false;
+      } catch (e) { return true; }
     });
+
+    if (STATE.destroyed || LS.annotation() !== an || taskId() !== last.taskId) { if (!STATE.destroyed) refreshCounts(); return; }
+    const pending = last.created.length || last.removed.length;
+    if (pending) STATE.undoStack.push(last);
 
     STATE.undo = STATE.undoStack[STATE.undoStack.length - 1] || null;
     STATE.last = null;
@@ -5782,7 +6000,8 @@
     let msg = `已撤销 ${del} 个${last.kind==='subjects'?'主体框':'裁剪框'}`;
     if (restore) msg += `，并还原 ${restore} 个被覆盖的旧框`;
     if (STATE.undoStack.length) msg += `（还能再退 ${STATE.undoStack.length} 步）`;
-    info(`<span class="lsac-ok">${msg}</span>`, true);
+    if (pending) msg += '，部分未完成，可再次撤销';
+    info(`<span class="${pending ? 'lsac-warn' : 'lsac-ok'}">${msg}</span>`, !pending);
   }
 
   /* ===================================================================
@@ -5791,16 +6010,17 @@
 
   async function boot() {
     const ok = await LS.ready(30000);
+    if (STATE.destroyed) return;
     if (!ok) { console.warn('[自动构图] Label Studio 未就绪'); return; }
     if (panel) return;
     panel = buildPanel();
     window.__LS_AUTO_COMPOSE__ = {
-      panel, run, fillOne, focusNewRegions, doUndo, detectSubjects, SubjectDetector, SubjectPicker, setStrategy, setCollapsed, clearPreview,
+      panel, run, fillOne, appendOne, addSubject, deleteCurrentSubject, destroy, focusNewRegions, doUndo, detectSubjects, SubjectDetector, SubjectPicker, setStrategy, setCollapsed, clearPreview,
       applyPanelSize, refreshCounts, assessCompleteness,
       LS, STATE, CropZoom, HeadHints, HeadDetector, ComposeCore, SceneAnalyze: window.SceneAnalyze,
       ASPECT_DEFS, STRATEGIES, cropRectToTarget, previewTargets, contentRect
     };
-    info('<span style="color:#57606a">红格=缺的比例，点一下直接补；回车写入、Z 撤销、Esc 清预览。</span>', true);
+    info('<span style="color:#57606a">点比例新增一个；勾选决定整轮。数字快捷键可选启用；Z 撤销、Esc 清预览。</span>', true);
     refreshCounts();
     if (RATIO_PANEL_ALIVE()) {
       info('<span class="lsac-warn">检测到旧版「比例齐全度浮窗」仍开着，两边会同时改标注，建议关掉它。</span>', false);
@@ -5808,20 +6028,29 @@
     watchAnnotation();
     CropZoom.watch();
     HeadHints.watch();
-    setTimeout(()=>SubjectDetector.prime(),250);
-    document.addEventListener('click', selectOutlinerSubject, true);
-    window.addEventListener('pagehide', clearWrittenHighlights);
-    window.addEventListener('pagehide', () => SubjectPicker.stop());
-    window.addEventListener('pagehide', () => CropZoom.stop());
-    window.addEventListener('pagehide', () => HeadHints.stop());
+    const primeTimer = setTimeout(()=>{ if (!STATE.destroyed) SubjectDetector.prime(); },250);
+    cleanups.push(() => clearTimeout(primeTimer));
+    listen(document, 'click', selectOutlinerSubject, true);
+    listen(window, 'pagehide', destroy);
+  }
+
+  function destroy() {
+    if (STATE.destroyed) return;
+    STATE.destroyed = true; STATE.busy = false; STATE.previewRevision++;
+    clearTimeout(STATE.previewTimer); STATE.previewTimer = 0; heldNumbers.clear();
+    SubjectPicker.stop(); CropZoom.stop(); HeadHints.stop();
+    clearPreview(); clearWrittenHighlights();
+    cleanups.splice(0).reverse().forEach(cleanup => { try { cleanup(); } catch (e) {} });
+    panel?.remove(); syncPanelScroll = () => {};
+    if (window.__LS_AUTO_COMPOSE__?.STATE === STATE) delete window.__LS_AUTO_COMPOSE__;
   }
 
   /** SPA 内切换任务时，标注会整个换掉 —— 轮询 region 签名，变了就刷新角标 */
   function watchAnnotation() {
     let lastSig = '';
     let lastAnnot = null;
-    setInterval(() => {
-      if (!panel || document.hidden) return;
+    const timer = setInterval(() => {
+      if (STATE.destroyed || !panel || document.hidden) return;
       refreshSubjects();
       const an = LS.annotation();
       if (!an) return;
@@ -5848,10 +6077,13 @@
         refreshCounts();
       }
     }, 1200);
+    cleanups.push(() => clearInterval(timer));
   }
 
+  // 在等待页面就绪时也可销毁，防止连续安装留下两个待启动实例。
+  window.__LS_AUTO_COMPOSE__ = { STATE, destroy };
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', boot, { once: true });
+    listen(document, 'DOMContentLoaded', boot, { once: true });
   } else {
     boot();
   }
