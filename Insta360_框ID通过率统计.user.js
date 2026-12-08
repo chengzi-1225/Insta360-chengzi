@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Insta360 框ID通过率统计
 // @namespace    local.insta360.region-pass-rate
-// @version      1.7.2
+// @version      1.7.3
 // @description  统计数据统一入口：项目ID、进度、周报看板、历史通过率和合并评论。
 // @match        https://label.insta360.com/*
 // @homepageURL  https://github.com/chengzi-1225/Insta360-chengzi
@@ -17,7 +17,7 @@
 (function () {
 'use strict';
 if (window.top !== window.self || document.documentElement.hasAttribute('data-i360-stats-loaded')) return;
-document.documentElement.setAttribute('data-i360-stats-loaded', '2.2.2');
+document.documentElement.setAttribute('data-i360-stats-loaded', '2.2.3');
 const Core = (() => {
 const DEFAULT_ORIGIN = 'https://label.insta360.com';
 const FIELD_NAMES = ['url', 'reviewer', 'annotator', 'result', 'reason', 'comment', 'ratio', 'image', 'attachment'];
@@ -1474,17 +1474,16 @@ function taskProblem(row) {
   return ['评论读取状态', '详情读取状态'].some(key => row[key] && row[key] !== '成功');
 }
 function commentBlock(row) {
-  return [
-    row.评论文字 || (row.评论图片 ? '（图片评论）' : '（无文字）'),
-    row.评论图片 && `图片：${row.评论图片}`,
-  ].filter(Boolean).join('\n');
+  return groupText(row.评论文字);
 }
 function mergedTaskComments(rows) {
   const tasks=new Map();
   for(const row of rows){const id=groupText(row.任务ID);if(!tasks.has(id))tasks.set(id,[]);tasks.get(id).push(row);}
-  return [...tasks].sort(([a],[b])=>a.localeCompare(b,'en',{numeric:true})).map(([id,comments])=>
-    `任务ID：${id}\n${[...comments].sort(compareComments).map((row,index)=>`${index+1}. ${commentBlock(row)}`).join('\n')}`
-  ).join('\n\n');
+  return [...tasks].sort(([a],[b])=>a.localeCompare(b,'en',{numeric:true})).map(([id,comments])=>{
+    const url=comments.find(row=>row.任务页面链接)?.任务页面链接;
+    const text=[...comments].sort(compareComments).map(commentBlock).filter(value=>value.trim());
+    return [`任务ID：${id}`,url && `任务链接：${url}`,...text.map((value,index)=>`${index+1}. ${value}`)].filter(Boolean).join('\n');
+  }).join('\n\n');
 }
 
 function groupProjectComments(output, projectRows = []) {
@@ -1641,11 +1640,11 @@ function mountReviewTools(container, callbacks = {}) {
         <section id="commentResults" hidden>
           <div class="resultbar"><strong>评论 · 按项目与标注员汇总</strong><button id="commentCsv" type="button">导出合并评论 CSV</button><button id="commentExcel" class="primary" type="button">导出评论 Excel</button></div>
           <p id="commentSummary" class="hint"></p><div id="commentWarning" class="warning" hidden></div>
-          <p class="hint">导出仅四列；合并评论按任务 ID 分段、逐条编号。点击“复制此人评论”可直接转发此人在当前项目的全部反馈。超长内容导出时续行，任务数量只在首行显示。</p>
+          <p class="hint">导出仅四列；每个任务附一次任务链接，文字评论逐条编号。图片及图片链接不展示，纯图片任务保留任务 ID 和任务链接。点击“复制此人评论”可直接转发，超长内容续行，任务数量只在首行显示。</p>
           <div class="tablewrap"><table id="commentTable"><thead><tr><th>项目ID</th><th>标注员</th><th>涉及任务数量</th><th>合并评论</th></tr></thead><tbody id="commentBody"></tbody></table></div>
           <details><summary>评论读取说明</summary><div id="commentDetails" class="detailsbody"></div></details>
         </section>
-        <div id="rules"><p>通过率 = 数据统计的标注通过总量 ÷（标注通过总量 + 标注被驳回总量）。不额外计入申诉通过量。</p><p>直接按所选项目和日期查询平台“数据统计”的标注信息，包含首尾日期；不再逐条读取任务历史。平台被审核总量与通过+驳回不一致时，保留原值并标记待核对。</p><p>项目所属优先工作区名称，缺失时用项目名称；同一所属、同一账号合并，不同所属分别统计。标注提交总数不含返修和返工；Regions数量按相同项目、日期读取，缺失值显示待核对。</p><p>评论 Excel 每个项目一张四列表：项目ID、标注员、涉及任务数量、合并评论；同一任务只显示一次任务ID，下面逐条编号。已解决及图片评论保留，读取异常另附“读取状态”。优先按标注员账号 ID 合并，归属不明的按任务分开标记待核对。</p><p>两项读取均完成后，“导出完整 Excel”同时包含通过率和评论。长评论分行保留。</p></div>
+        <div id="rules"><p>通过率 = 数据统计的标注通过总量 ÷（标注通过总量 + 标注被驳回总量）。不额外计入申诉通过量。</p><p>直接按所选项目和日期查询平台“数据统计”的标注信息，包含首尾日期；不再逐条读取任务历史。平台被审核总量与通过+驳回不一致时，保留原值并标记待核对。</p><p>项目所属优先工作区名称，缺失时用项目名称；同一所属、同一账号合并，不同所属分别统计。标注提交总数不含返修和返工；Regions数量按相同项目、日期读取，缺失值显示待核对。</p><p>评论 Excel 每个项目一张四列表：项目ID、标注员、涉及任务数量、合并评论；同一任务只显示一次任务ID与任务链接，文字逐条编号。已解决评论保留，图片及图片链接不展示，读取异常另附“读取状态”。优先按标注员账号 ID 合并，归属不明的按任务分开标记待核对。</p><p>两项读取均完成后，“导出完整 Excel”同时包含通过率和评论。长评论分行保留。</p></div>
       </main>
     </section></div>`;
   root.append(layout);
@@ -1789,7 +1788,17 @@ function mountReviewTools(container, callbacks = {}) {
       annotator.append(name,copy);
       if(person.status!=='已读取'){const review=document.createElement('span');review.className='comment-review';review.textContent='待核对';annotator.append(review);}
       const count=document.createElement('td');count.textContent=person.task_count;
-      const content=document.createElement('td'),text=document.createElement('pre');text.className='comment-text';text.textContent=person.merged_comments || '（暂无评论内容，请核对读取结果）';content.append(text);
+      const content=document.createElement('td'),text=document.createElement('pre');text.className='comment-text';
+      const taskLinks=new Set(person.task_urls.split('\n'));
+      for(const [index,line] of (person.merged_comments || '（暂无评论内容，请核对读取结果）').split('\n').entries()){
+        if(index)text.append(document.createTextNode('\n'));
+        const url=line.startsWith('任务链接：')?line.slice('任务链接：'.length):'';
+        if(taskLinks.has(url)&&/^https?:\/\/\S+$/.test(url)){
+          const link=document.createElement('a');link.href=url;link.textContent='打开任务';link.title=url;link.target='_blank';link.rel='noopener noreferrer';link.dataset.commentTaskLink='';
+          text.append(document.createTextNode('任务链接：'),link);
+        }else text.append(document.createTextNode(line));
+      }
+      content.append(text);
       tr.append(project,annotator,count,content);
       $('commentBody').append(tr);
     }
