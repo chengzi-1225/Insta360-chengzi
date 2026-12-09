@@ -2,8 +2,8 @@
 // @name         insta360-IDswitching
 // @namespace    local.ls.toolkit
 // @author       chengzi
-// @version      3.21.3
-// @description  自动识别页面标签，手动预设记为项目默认并跨任务沿用；紧凑快捷键设置，保留原版工具栏、逐条切换、字段整组设置及常显。
+// @version      3.21.4
+// @description  自动识别页面标签，默认预设独立记忆，临时切换和标签重新读取不取消勾选；保留原版工具栏、逐条切换、字段整组设置及常显。
 // @updateURL    https://raw.githubusercontent.com/chengzi-1225/Insta360-chengzi/refs/heads/main/insta360-IDswitching.user.js
 // @downloadURL  https://raw.githubusercontent.com/chengzi-1225/Insta360-chengzi/refs/heads/main/insta360-IDswitching.user.js
 // @match        *://label.insta360.com/*
@@ -1440,6 +1440,7 @@
     const SKIP_HUMAN = true;
     const MODE_BTN_ID = '__outliner_mode_btn';
     let fieldContext = projectFields.context();
+    let fieldTaskId = fieldContext.store?.task?.id, fieldTaskRoute = location.pathname + location.search;
     let RATIO_STORAGE_KEY = fieldContext.key ? fieldContext.key + ':presets' : null;
     function loadGroupSwitching() {
       try { return !!fieldContext.key && localStorage.getItem(fieldContext.key + ':grouped') === 'true'; }
@@ -1505,24 +1506,27 @@
     }
 
     function loadRatios() {
-      const fallback = { custom: [], removed: [], selected: NONE_KEY, multiple: [] };
+      const fallback = { custom: [], removed: [], selected: NONE_KEY, multiple: [], defaults: { selected: NONE_KEY, multiple: [] } };
       try {
         const saved = JSON.parse(RATIO_STORAGE_KEY && localStorage.getItem(RATIO_STORAGE_KEY) || 'null');
         if (!saved || saved.version !== 1 || !Array.isArray(saved.custom) || saved.custom.length > MAX_CUSTOM_RATIOS) return fallback;
-        const removed = Array.isArray(saved.removed) ? [...new Set(saved.removed.filter(key => presetKeys.has(key)))] : [];
+        const removed = Array.isArray(saved.removed) ? [...new Set(saved.removed.filter(key => typeof key === 'string'))] : [];
         const keys = new Set([...presetKeys].filter(key => !removed.includes(key))), custom = [];
         for (const value of saved.custom) {
           const ratio = value && typeof value === 'object' && value.type === 'label' ? parseNamedPreset(value.label) : parseRatio(value);
           if (!ratio || presetKeys.has(ratio.key) || keys.has(ratio.key)) continue;
           keys.add(ratio.key); custom.push(ratio);
         }
-        const multiple = Array.isArray(saved.multiple) ? [...new Set(saved.multiple.filter(key => keys.has(key)))] : [];
+        const multiple = Array.isArray(saved.multiple) ? [...new Set(saved.multiple.filter(key => typeof key === 'string'))] : [];
         const selection = normalizePresetSelection(saved.selected, multiple, keys);
+        // 默认勾选保留原始键；某个字段暂时未被读取时，仅暂停匹配，不删除用户的选择。
+        const defaults = saved.selected === 'all' && (fieldContext.config || presetKeys.size) ? selection :
+          { selected: typeof saved.selected === 'string' ? saved.selected : NONE_KEY, multiple };
         // 旧版显式保存的全选转成固定集合，之后新读取的字段不会自动加入。
         if (saved.selected === 'all' && (fieldContext.config || presetKeys.size)) {
           try { persistRatios(custom, selection.selected, new Set(removed), selection.multiple); } catch (e) {}
         }
-        return { custom, removed, ...selection };
+        return { custom, removed, ...selection, defaults };
       } catch (e) { return fallback; }
     }
 
@@ -1530,6 +1534,7 @@
     let customRatios = savedRatios.custom, selectedRatio = savedRatios.selected;
     let selectedMultiple = savedRatios.multiple;
     let removedPresetKeys = new Set(savedRatios.removed);
+    let presetDefaults = savedRatios.defaults;
     function allRatios() { return [...PRESET_RATIOS.filter(ratio => !removedPresetKeys.has(ratio.key)), ...customRatios]; }
     function ratioChoices() { return allRatios().filter(ratio => ratio.type !== 'label'); }
     function ratioLabel(key) {
@@ -1603,9 +1608,9 @@
       }
       const active = new Set(checkedPresetKeys()), presets = allRatios();
       for (const input of select.querySelectorAll('input[type=checkbox]')) {
-        const checked = input.value === 'all' ? currentMode().id !== 'track' && presets.length > 0 && presets.every(p=>active.has(p.key)) : active.has(input.value);
+        const checked = input.value === 'all' ? presetDefaults.selected !== 'track' && presets.length > 0 && presets.every(p=>active.has(p.key)) : active.has(input.value);
         if (input.checked !== checked) input.checked = checked;
-        const partial = input.value === 'all' && currentMode().id!=='track' && active.size > 0 && active.size < presets.length;
+        const partial = input.value === 'all' && presetDefaults.selected !== 'track' && active.size > 0 && active.size < presets.length;
         if (input.indeterminate !== partial) input.indeterminate = partial;
         if (input.parentElement.classList.contains('is-selected') !== checked) input.parentElement.classList.toggle('is-selected', checked);
       }
@@ -1620,12 +1625,12 @@
           disabled ? '勾选单个预设后可删除，也可打开“新增”管理' : `从预设列表删除 ${ratioLabel(selectedRatio)}，保留标注框`;
         if (remove.title !== title) remove.title = title;
       }
-      const title = `当前预设：${presetSummary()}；勾选即生效，记为本项目默认，切换任务或刷新后自动沿用`;
+      const title = `默认预设：${presetSummary(true)}；当前切换：${presetSummary()}。勾选即生效，临时切换不修改默认勾选`;
       if (select.title !== title) select.title = title;
       const trigger = document.getElementById(RATIO_TRIGGER_ID);
       if (trigger) {
         const summary = trigger.querySelector('.preset-summary');
-        const text = presetSummary();
+        const text = presetSummary(true);
         if (summary.textContent !== text) summary.textContent = text;
         if (trigger.title !== title) trigger.title = title;
         const count = ratioPopover.querySelector('.preset-count');
@@ -1690,28 +1695,35 @@
     window.addEventListener('resize', positionPresetPanel);
     document.addEventListener('scroll', positionPresetPanel, true);
 
-    function checkedPresetKeys() {
-      const key = currentMode().ratioKey;
-      if (!key || key === NONE_KEY) return [];
-      if (key === 'all') return allRatios().map(ratio => ratio.key);
-      return key === MULTI_KEY ? [...selectedMultiple] : [key];
+    function checkedPresetKeys(includeUnavailable = false) {
+      if (includeUnavailable && presetDefaults.selected !== 'all') {
+        const keys = presetDefaults.selected === MULTI_KEY ? presetDefaults.multiple : [presetDefaults.selected];
+        return keys.filter(key=>key !== NONE_KEY && !removedPresetKeys.has(key));
+      }
+      const selection = normalizePresetSelection(presetDefaults.selected, presetDefaults.multiple, new Set(allRatios().map(preset=>preset.key)));
+      return selection.selected === 'track' ? ['track'] : selection.multiple;
     }
 
-    function presetSummary() {
-      if (currentMode().id === 'track') return '单条轨迹';
-      const keys = checkedPresetKeys(), presets = allRatios();
+    function presetSummary(defaults = false) {
+      const key = defaults ? presetDefaults.selected : currentMode().ratioKey;
+      if (key === 'track') return '单条轨迹';
+      const presets = allRatios();
+      const keys = defaults ? checkedPresetKeys() : key === MULTI_KEY ? selectedMultiple :
+        key === 'all' ? presets.map(preset=>preset.key) : key === NONE_KEY ? [] : [key];
       if (presets.length && keys.length === presets.length) return '全选';
       return keys.length > 1 ? `${keys.length} 项` : keys.length ? ratioLabel(keys[0]) : '未选择';
     }
 
     function selectPresetKeys(keys) {
       const ordered = allRatios().filter(ratio => keys.has(ratio.key)).map(ratio => ratio.key);
+      const available = new Set(allRatios().map(ratio=>ratio.key));
+      for (const key of checkedPresetKeys(true)) if (key !== 'track' && keys.has(key) && !available.has(key)) ordered.push(key);
       const selection = ordered.length > 1 ? MULTI_KEY : ordered[0] || NONE_KEY;
       return commitRatios(customRatios, selection, true, removedPresetKeys, ordered);
     }
     function togglePreset(key, checked) {
-      if (key === 'track') {setMode(checked ? 'track' : ratioModeId(NONE_KEY));return;}
-      const keys = new Set(checkedPresetKeys());
+      if (key === 'track') {commitRatios(customRatios, checked ? 'track' : NONE_KEY, true, removedPresetKeys, []);return;}
+      const keys = new Set(checkedPresetKeys(true));
       if (key === 'all') {
         keys.clear();
         if (checked) allRatios().forEach(preset => keys.add(preset.key));
@@ -1733,7 +1745,7 @@
       select.addEventListener('pointerdown', event => {
         if (event.button !== 0 || event.isPrimary === false || event.pointerType === 'touch' || event.target.closest('.preset-all')) return;
         const anchor=event.target.closest('label')?.querySelector('input');
-        gesture = { id:event.pointerId, x:event.clientX, y:event.clientY, base:new Set(checkedPresetKeys()),
+        gesture = { id:event.pointerId, x:event.clientX, y:event.clientY, base:new Set(checkedPresetKeys(true)),
           subtract:event.altKey ? true : anchor ? anchor.checked : null, dragging:false, hits:[] };
       });
       document.addEventListener('pointermove', event => {
@@ -1826,16 +1838,9 @@
     }
     let MODES = buildModes();
 
-    // —— 模式持久化 ——
+    // —— 默认勾选独立持久化；临时模式在刷新、换任务后恢复默认范围 ——
     let STORAGE_KEY = fieldContext.key ? fieldContext.key + ':mode' : null;
     function loadSavedMode() {
-      try {
-        const saved = STORAGE_KEY && localStorage.getItem(STORAGE_KEY);
-        if (saved) {
-          const i = MODES.findIndex(m => m.id === (saved === 'ratio' ? ratioModeId(selectedRatio) : saved));
-          if (i >= 0) return i;
-        }
-      } catch (e) {}
       const selected = MODES.findIndex(m=>m.id===ratioModeId(selectedRatio));
       return selected >= 0 ? selected : MODES.findIndex(m=>m.ratioKey===NONE_KEY);
     }
@@ -1843,7 +1848,6 @@
       if (m.ratioKey) selectedRatio = m.ratioKey;
       try {
         if(STORAGE_KEY)localStorage.setItem(STORAGE_KEY, m.id);
-        persistRatios(customRatios, selectedRatio);
       } catch (e) {}
     }
     let modeIndex = loadSavedMode();
@@ -1854,22 +1858,24 @@
       const next=projectFields.context();if(next.pending)return false;
       // 换任务时模型和配置可能短暂消失，不能把加载中的空列表保存为用户的默认选择。
       if ((!next.key && fieldContext.key) || (!next.config && fieldContext.config)) return false;
-      if(next.config && next.key===fieldContext.key && next.config===fieldContext.config) {fieldContext=next;return true;}
+      const changedTask = next.ann !== fieldContext.ann || next.store?.task?.id !== fieldTaskId || location.pathname + location.search !== fieldTaskRoute;
+      if(next.config && next.key===fieldContext.key && next.config===fieldContext.config && !changedTask) {fieldContext=next;return true;}
       const presets=projectFields.presets(next);
       if (!next.config && !presets.length) return false;
       const changedProject=next.key!==fieldContext.key;
       const reloadSaved=changedProject || (!fieldContext.config && !!next.config);
-      if(reloadSaved || JSON.stringify(presets)!==JSON.stringify(PRESET_RATIOS)) {
-        const previous=currentMode()?.ratioKey, previousKeys=checkedPresetKeys();
+      if(changedTask || reloadSaved || JSON.stringify(presets)!==JSON.stringify(PRESET_RATIOS)) {
+        cancelMarquee();
         PRESET_RATIOS=presets;presetKeys.clear();presets.forEach(p=>presetKeys.add(p.key));
         fieldContext=next;RATIO_STORAGE_KEY=next.key ? next.key+':presets' : null;STORAGE_KEY=next.key ? next.key+':mode' : null;
-        if(reloadSaved) {const saved=loadRatios();customRatios=saved.custom;selectedRatio=saved.selected;selectedMultiple=saved.multiple;removedPresetKeys=new Set(saved.removed);grouped=loadGroupSwitching();}
-        else {const selection=normalizePresetSelection(previous,previousKeys,new Set(allRatios().map(p=>p.key)));selectedRatio=selection.selected;selectedMultiple=selection.multiple;}
-        MODES=buildModes();modeIndex=reloadSaved ? loadSavedMode() : MODES.findIndex(m=>m.id===ratioModeId(selectedRatio));
+        const saved=loadRatios();customRatios=saved.custom;selectedRatio=saved.selected;selectedMultiple=saved.multiple;removedPresetKeys=new Set(saved.removed);presetDefaults=saved.defaults;
+        if(reloadSaved)grouped=loadGroupSwitching();
+        MODES=buildModes();modeIndex=loadSavedMode();
         if(modeIndex<0)modeIndex=MODES.findIndex(m=>m.ratioKey===NONE_KEY);
         selectedRatio=currentMode().ratioKey;navigationAnchor=null;refreshGroupSwitchButton();
-        if(!changedProject)saveMode(currentMode());
+        // 自动扫描只恢复可用项，绝不把临时缺项后的范围写回默认设置或当前模式。
       } else fieldContext=next;
+      fieldTaskId=next.store?.task?.id;fieldTaskRoute=location.pathname+location.search;
       return true;
     }
     function matchMode(item) { return !!item && !!currentMode().match(item); }
@@ -1980,7 +1986,7 @@
       navigationAnchor = null;
       clearOutline();
       syncManual();
-      saveMode(currentMode()); // 写入 localStorage，下次打开保持
+      saveMode(currentMode()); // 临时模式单独记录，不覆盖默认勾选。
       const av = getAvail();
       showToast(`切换 ID 模式：${presetSummary()}（${av.length} 项）`, 1600);
       updateModeButton();
@@ -1998,7 +2004,7 @@
       navigationAnchor = null;
       clearOutline();
       syncManual();
-      saveMode(currentMode()); // 写入 localStorage，下次打开保持
+      saveMode(currentMode()); // 临时模式单独记录，不覆盖默认勾选。
       const av = getAvail();
       showToast(`切换 ID 模式：${presetSummary()}（${av.length} 项）`, 1600);
       updateModeButton();
@@ -2054,9 +2060,10 @@
     function commitRatios(custom, key, activate, removed = removedPresetKeys, multiple = selectedMultiple) {
       const available = [...PRESET_RATIOS.filter(ratio => !removed.has(ratio.key)), ...custom];
       const ratioKeys = new Set(available.map(ratio => ratio.key));
-      const nextMultiple = [...new Set(multiple.filter(value => ratioKeys.has(value)))];
+      const rememberedKeys = new Set(checkedPresetKeys(true));
+      const nextMultiple = [...new Set(multiple.filter(value => !removed.has(value) && value !== 'track' && (ratioKeys.has(value) || rememberedKeys.has(value))))];
       if (key === MULTI_KEY && nextMultiple.length < 2) key = nextMultiple[0] || NONE_KEY;
-      if (key !== 'all' && key !== 'track' && key !== MULTI_KEY && key !== NONE_KEY && !available.some(ratio => ratio.key === key)) return false;
+      if (key !== 'all' && key !== 'track' && key !== MULTI_KEY && key !== NONE_KEY && !ratioKeys.has(key) && !rememberedKeys.has(key)) return false;
       try { persistRatios(custom, key, removed, nextMultiple); }
       catch (error) {
         ratioFeedback('预设设置保存失败，请检查此站点的存储权限。当前设置未更改。', true);
@@ -2065,6 +2072,7 @@
       }
       const previousMode = currentMode().id;
       customRatios = custom; selectedRatio = key; removedPresetKeys = removed; selectedMultiple = nextMultiple;
+      presetDefaults = { selected: key, multiple: [...nextMultiple] };
       MODES = buildModes();
       const nextMode = activate || previousMode === ratioModeId(MULTI_KEY) ? ratioModeId(key) : previousMode;
       // 当前选择失效时保持未选择，避免读取或删除预设后自动勾选其他项。
@@ -2081,7 +2089,9 @@
       const removed = new Set(removedPresetKeys);
       if (presetKeys.has(key)) removed.add(key);
       const custom = customRatios.filter(value => value.key !== key);
-      if (commitRatios(custom, selectedRatio === key ? NONE_KEY : selectedRatio, false, removed)) {
+      const remaining = checkedPresetKeys(true).filter(value=>value !== key);
+      const selection = remaining.length > 1 ? MULTI_KEY : remaining[0] || NONE_KEY;
+      if (commitRatios(custom, selection, selectedRatio === key, removed, remaining)) {
         ratioFeedback(`已删除预设 ${ratio.label}，标注框保持不变。`, false);
         showToast(`已删除预设 ${ratio.label}`, 1600);
       }
