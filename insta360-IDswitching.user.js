@@ -2,8 +2,8 @@
 // @name         insta360-IDswitching
 // @namespace    local.ls.toolkit
 // @author       chengzi
-// @version      3.21.2
-// @description  自动识别页面标签但不自动勾选，紧凑双列快捷键设置；保留原版工具栏、逐条切换、字段整组设置及常显。
+// @version      3.21.3
+// @description  自动识别页面标签，手动预设记为项目默认并跨任务沿用；紧凑快捷键设置，保留原版工具栏、逐条切换、字段整组设置及常显。
 // @updateURL    https://raw.githubusercontent.com/chengzi-1225/Insta360-chengzi/refs/heads/main/insta360-IDswitching.user.js
 // @downloadURL  https://raw.githubusercontent.com/chengzi-1225/Insta360-chengzi/refs/heads/main/insta360-IDswitching.user.js
 // @match        *://label.insta360.com/*
@@ -1519,7 +1519,7 @@
         const multiple = Array.isArray(saved.multiple) ? [...new Set(saved.multiple.filter(key => keys.has(key)))] : [];
         const selection = normalizePresetSelection(saved.selected, multiple, keys);
         // 旧版显式保存的全选转成固定集合，之后新读取的字段不会自动加入。
-        if (saved.selected === 'all') {
+        if (saved.selected === 'all' && (fieldContext.config || presetKeys.size)) {
           try { persistRatios(custom, selection.selected, new Set(removed), selection.multiple); } catch (e) {}
         }
         return { custom, removed, ...selection };
@@ -1620,7 +1620,7 @@
           disabled ? '勾选单个预设后可删除，也可打开“新增”管理' : `从预设列表删除 ${ratioLabel(selectedRatio)}，保留标注框`;
         if (remove.title !== title) remove.title = title;
       }
-      const title = `当前预设：${presetSummary()}；勾选即生效，支持多选并自动保存`;
+      const title = `当前预设：${presetSummary()}；勾选即生效，记为本项目默认，切换任务或刷新后自动沿用`;
       if (select.title !== title) select.title = title;
       const trigger = document.getElementById(RATIO_TRIGGER_ID);
       if (trigger) {
@@ -1852,16 +1852,20 @@
     function currentMode() { return MODES[modeIndex]; }
     function syncFields() {
       const next=projectFields.context();if(next.pending)return false;
+      // 换任务时模型和配置可能短暂消失，不能把加载中的空列表保存为用户的默认选择。
+      if ((!next.key && fieldContext.key) || (!next.config && fieldContext.config)) return false;
       if(next.config && next.key===fieldContext.key && next.config===fieldContext.config) {fieldContext=next;return true;}
       const presets=projectFields.presets(next);
+      if (!next.config && !presets.length) return false;
       const changedProject=next.key!==fieldContext.key;
-      if(changedProject || JSON.stringify(presets)!==JSON.stringify(PRESET_RATIOS)) {
+      const reloadSaved=changedProject || (!fieldContext.config && !!next.config);
+      if(reloadSaved || JSON.stringify(presets)!==JSON.stringify(PRESET_RATIOS)) {
         const previous=currentMode()?.ratioKey, previousKeys=checkedPresetKeys();
         PRESET_RATIOS=presets;presetKeys.clear();presets.forEach(p=>presetKeys.add(p.key));
         fieldContext=next;RATIO_STORAGE_KEY=next.key ? next.key+':presets' : null;STORAGE_KEY=next.key ? next.key+':mode' : null;
-        if(changedProject) {const saved=loadRatios();customRatios=saved.custom;selectedRatio=saved.selected;selectedMultiple=saved.multiple;removedPresetKeys=new Set(saved.removed);grouped=loadGroupSwitching();}
+        if(reloadSaved) {const saved=loadRatios();customRatios=saved.custom;selectedRatio=saved.selected;selectedMultiple=saved.multiple;removedPresetKeys=new Set(saved.removed);grouped=loadGroupSwitching();}
         else {const selection=normalizePresetSelection(previous,previousKeys,new Set(allRatios().map(p=>p.key)));selectedRatio=selection.selected;selectedMultiple=selection.multiple;}
-        MODES=buildModes();modeIndex=changedProject ? loadSavedMode() : MODES.findIndex(m=>m.id===ratioModeId(selectedRatio));
+        MODES=buildModes();modeIndex=reloadSaved ? loadSavedMode() : MODES.findIndex(m=>m.id===ratioModeId(selectedRatio));
         if(modeIndex<0)modeIndex=MODES.findIndex(m=>m.ratioKey===NONE_KEY);
         selectedRatio=currentMode().ratioKey;navigationAnchor=null;refreshGroupSwitchButton();
         if(!changedProject)saveMode(currentMode());
@@ -2258,7 +2262,7 @@
         const title = document.createElement('span'); title.textContent = '选择预设';
         const count = document.createElement('span'); count.className = 'preset-count';
         heading.append(title, count);
-        const hint = document.createElement('div'); hint.className = 'preset-hint'; hint.textContent = '拖动勾选 / 取消 · 自动保存';
+        const hint = document.createElement('div'); hint.className = 'preset-hint'; hint.textContent = '拖动勾选 / 取消 · 记为本项目默认';
         hint.title = '从已勾选项拖动可批量取消，从未勾选项拖动可批量勾选；Alt 拖动始终取消';
         const select = document.createElement('div'); select.id = RATIO_SELECT_ID;
         select.setAttribute('role', 'group'); select.setAttribute('aria-label', '预设选择');
@@ -2736,522 +2740,6 @@
     };
 
     console.log('[可用性 单/多 按钮] v3.12.3 已加载');
-  })();
-
-  /* ============================================================
-   *  模块 3：「清空标签」及「删除人物」按钮
-   *  — 主流程：遍历所有 ID，逐个取消勾选（保留框）
-   *  — 备选：deleteAll 删掉所有 region（控制台调）
-   * ============================================================ */
-  (function moduleClearTagsBtn() {
-
-    const BTN_ID = '__clear_tags_btn';
-    const ACTION_BAR_ID = '__label_actions_toolbar';
-    const PERSON_BUTTONS = [
-      { person: 1, id: '__delete_person_1_btn', label: '删除人物-1', title: '删除人物-1的框及ID1–ID6的框' },
-      { person: 2, id: '__delete_person_2_btn', label: '删除人物-2', title: '删除人物-2的框及ID7–ID12的框' },
-    ];
-    const INPUT_SEL = 'input.ant-checkbox-input, input.ant-radio-input, input[type="checkbox"], input[type="radio"]';
-    const CFG = {
-      AUTO_UPDATE: true,
-      STEP_DELAY_ACTIVATE: 80,
-      STEP_DELAY_UPDATE: 100,
-      WAIT_TIMEOUT: 500,
-      WAIT_INTERVAL: 25,
-    };
-    const MOUNT_SELECTORS = ['.lsf-labels.lsf-labels_inline', '.lsf-labels'];
-
-    let btnEl = null;
-    let currentMount = null;
-    let batchRunning = false;
-    let activeDeletePerson = null;
-
-    function findStore() {
-      if (window.Htx && window.Htx.annotationStore) return window.Htx;
-      for (const key of ['__lsf', 'LS', 'labelStudio', '__store', 'lsf']) {
-        try { const v = window[key]; if (v && v.annotationStore) return v; } catch (e) {}
-      }
-      return null;
-    }
-
-    function getAnnotation() {
-      const s = findStore();
-      if (s) {
-        const as = s.annotationStore || s;
-        const ann = as.selected || as.current;
-        if (ann) return ann;
-      }
-      // 部分页面不暴露 Htx；Outliner 的原生 React item 同样指向当前 annotation。
-      for (const item of document.querySelectorAll('.lsf-outliner, .lsf-outliner-item')) {
-        let fiber = getReactFiber(item);
-        for (let depth = 0; fiber && depth < 40; depth++, fiber = fiber.return) {
-          try {
-            const props = fiber.memoizedProps;
-            const ann = props && (props.item && props.item.annotation || props.regions && props.regions.annotation);
-            if (ann && ann.regionStore) return ann;
-          } catch (e) {}
-        }
-      }
-      return null;
-    }
-
-    function getRegions(ann) {
-      if (!ann) return null;
-      const regions = ann.regionStore && ann.regionStore.regions || ann.areas;
-      if (!regions) return null;
-      if (typeof regions.values === 'function') return Array.from(regions.values());
-      if (typeof regions[Symbol.iterator] === 'function') return Array.from(regions);
-      return null;
-    }
-
-    function personForRegion(region) {
-      if (region.classification) return null;
-      const labels = [];
-      const add = values => {
-        if (typeof values === 'string') labels.push(values);
-        else if (values && typeof values[Symbol.iterator] === 'function') {
-          for (const value of values) if (typeof value === 'string') labels.push(value);
-        }
-      };
-      add(region.labels);
-      add(region.labeling && region.labeling.mainValue);
-      if (region.labelings) for (const result of region.labelings) add(result.mainValue);
-      if (!labels.length) add(region.labelName);
-      const groups = new Set();
-      for (const label of labels) {
-        const person = label.match(/^\s*人物\s*[-_－:：]?\s*(\d+)(?!\d)/);
-        if (person && (Number(person[1]) === 1 || Number(person[1]) === 2)) groups.add(Number(person[1]));
-        const id = label.match(/^\s*id\s*[-_－:：]?\s*(\d+)\b/i);
-        const n = id ? Number(id[1]) : 0;
-        if (n >= 1 && n <= 6) groups.add(1);
-        else if (n >= 7 && n <= 12) groups.add(2);
-      }
-      // 一个框带有相互冲突的分组标签时，不擅自选择其删除范围。
-      return groups.size === 1 ? groups.values().next().value : null;
-    }
-
-    function deletionScope() {
-      const s = findStore();
-      return location.href + '|' + (s && s.task && s.task.id || '');
-    }
-
-    async function deletePerson(person) {
-      if (person !== 1 && person !== 2) return;
-      if (batchRunning) { showToast('正在批量处理中…'); return; }
-      batchRunning = true;
-      activeDeletePerson = person;
-      setBtnState('running', '删除中…');
-      let deleted = 0;
-      try {
-        const ann = getAnnotation(), initialScope = deletionScope();
-        const regions = getRegions(ann);
-        if (!regions) { showToast('无法读取当前标注的框，未执行删除', 2500); return; }
-        if (typeof ann.isReadOnly === 'function' && ann.isReadOnly()) {
-          showToast('当前标注为只读，无法删除', 2500); return;
-        }
-        // 先保存模型引用；从后向前删除，避免父框和左侧行号变化影响目标。
-        const targets = regions.filter(region => personForRegion(region) === person).reverse();
-        if (!targets.length) { showToast(`未找到人物-${person}及其对应ID的框`, 2500); return; }
-        if (targets.some(region => typeof region.deleteRegion !== 'function')) {
-          showToast('部分框没有可用的原生删除方法，未执行删除', 3000); return;
-        }
-        const stillCurrent = () => getAnnotation() === ann && deletionScope() === initialScope;
-        let interrupted = false;
-        for (let i = 0; i < targets.length; i++) {
-          if (!stillCurrent()) { interrupted = true; break; }
-          setBtnState('running', `删除中 ${i + 1}/${targets.length}`);
-          const region = targets[i];
-          const currentRegions = getRegions(ann) || [];
-          if (!currentRegions.includes(region)) continue;
-          if (personForRegion(region) !== person) continue;
-          if (region.readonly === true || typeof region.isReadOnly === 'function' && region.isReadOnly()) continue;
-          try {
-            // 原生方法负责删除框、标签及相关关系；不直接移除页面 DOM。
-            await region.deleteRegion();
-            const started = Date.now();
-            while (stillCurrent() && (getRegions(ann) || []).includes(region) && Date.now() - started < CFG.WAIT_TIMEOUT) {
-              await sleep(CFG.WAIT_INTERVAL);
-            }
-            if (!stillCurrent()) { interrupted = true; break; }
-            if (!(getRegions(ann) || []).includes(region)) deleted++;
-          } catch (error) {
-            console.warn(`[删除人物-${person}] 一个框未能删除：`, error);
-          }
-          await sleep(CFG.WAIT_INTERVAL);
-        }
-        if (!stillCurrent()) interrupted = true;
-        if (interrupted) { showToast('任务或标注已切换，已停止本次删除', 3000); return; }
-        if (deleted > 0 && CFG.AUTO_UPDATE) {
-          fireUpdateButtonLocal();
-          await sleep(CFG.STEP_DELAY_UPDATE);
-        }
-        const remaining = (getRegions(ann) || []).filter(region => personForRegion(region) === person).length;
-        showToast(remaining ? `人物-${person}：已删除${deleted}个框，${remaining}个未删除` :
-          `已删除人物-${person}及对应ID，共${deleted}个框`, 3000);
-      } catch (error) {
-        console.warn(`[删除人物-${person}] 本次操作停止：`, error);
-        showToast(`删除停止，已删除${deleted}个框；请检查当前标注`, 3000);
-      } finally {
-        batchRunning = false;
-        activeDeletePerson = null;
-        setBtnState('idle', '清空标签');
-      }
-    }
-
-    function countRegions() {
-      const ann = getAnnotation();
-      if (!ann) return 0;
-      try {
-        const rs = ann.regionStore && ann.regionStore.regions;
-        if (!rs) return 0;
-        if (typeof rs.size === 'number') return rs.size;
-        if (typeof rs.length === 'number') return rs.length;
-      } catch (e) {}
-      return 0;
-    }
-
-    function fireUpdateButtonLocal() {
-      return pageTargets.update('values', true);
-    }
-
-    /* ---- 判断 choice 是否勾选 ---- */
-    function isChoiceChecked(choice) {
-      if (!choice) return false;
-      const i = choice.querySelector(INPUT_SEL);
-      if (i && i.checked) return true;
-      if (choice.querySelector('.ant-checkbox-checked, .ant-radio-checked')) return true;
-      if (i && i.getAttribute('aria-checked') === 'true') return true;
-      return false;
-    }
-
-    /* ---- 取消单个 choice 的勾选（不删 region） ---- */
-    function uncheckChoice(choice) {
-      if (!choice) return false;
-      let any = false;
-      choice.querySelectorAll(INPUT_SEL).forEach(i => {
-        if (!i.checked) return;
-        const prev = true;
-        try { i.click(); } catch (e) {}
-        if (!i.checked) { any = true; return; }
-        try {
-          i.checked = false;
-          if (i._valueTracker && typeof i._valueTracker.setValue === 'function') i._valueTracker.setValue(prev);
-          i.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
-          i.dispatchEvent(new Event('change', { bubbles: true, cancelable: true }));
-          any = true;
-        } catch (e) {}
-      });
-      if (!any) {
-        const cv = choice.querySelector('.ant-checkbox-checked, .ant-radio-checked');
-        if (cv) {
-          const t = cv.querySelector('input') || choice.querySelector(INPUT_SEL) || cv;
-          try { t.click(); any = true; } catch (e) {}
-        }
-      }
-      return any;
-    }
-
-    /* ---- 清空当前 region 的所有勾选（不删 region） ---- */
-    function clearCurrent() {
-      const choices = document.querySelectorAll('.lsf-choice');
-      let cleared = 0;
-      choices.forEach(c => { if (isChoiceChecked(c) && uncheckChoice(c)) cleared++; });
-      try { window.__UDBTN && window.__UDBTN.refresh && window.__UDBTN.refresh(); } catch (e) {}
-      return cleared;
-    }
-
-    function activateItemForClear(item) {
-      if (!item || !item.isConnected) return;
-      item.scrollIntoView({ block: 'nearest' });
-      ['mousedown', 'mouseup', 'click'].forEach(et => item.dispatchEvent(new MouseEvent(et, { bubbles: true, cancelable: true })));
-    }
-
-    function getChoicesSignature() {
-      const choices = document.querySelectorAll('.lsf-choice');
-      if (!choices.length) return '';
-      const names = [];
-      choices.forEach(c => {
-        const t = c.querySelector('.lsf-choice__item, label') || c;
-        names.push((t.textContent || '').trim().slice(0, 30));
-      });
-      return names.join('|');
-    }
-
-    async function waitForChoicesChange(prevSig, maxMs) {
-      const t0 = Date.now();
-      while (Date.now() - t0 < maxMs) {
-        const sig = getChoicesSignature();
-        if (sig && sig !== prevSig) return true;
-        await sleep(CFG.WAIT_INTERVAL);
-      }
-      return false;
-    }
-
-    /* ---- 主流程：遍历所有 ID，逐个清空标签（保留框） ---- */
-    async function clearAllTags() {
-      if (batchRunning) { showToast('正在清空中…'); return; }
-      batchRunning = true;
-      setBtnState('running', '清空中...');
-
-      const items = Array.from(document.querySelectorAll('.lsf-outliner-item'));
-      if (!items.length) {
-        batchRunning = false;
-        setBtnState('idle', '清空标签');
-        showToast('没有找到任何 ID 条目');
-        return;
-      }
-
-      console.log(`[清标签] 开始遍历 ${items.length} 个 ID`);
-      let totalCleared = 0;
-      let touched = 0;
-
-      for (let i = 0; i < items.length; i++) {
-        const item = items[i];
-        setBtnState('running', `${i + 1}/${items.length}`);
-        if (!item.isConnected) continue;
-
-        try {
-          const prevSig = getChoicesSignature();
-          activateItemForClear(item);
-          await waitForChoicesChange(prevSig, CFG.WAIT_TIMEOUT);
-          await sleep(CFG.STEP_DELAY_ACTIVATE);
-
-          const cleared = clearCurrent();
-          if (cleared > 0) {
-            totalCleared += cleared;
-            touched++;
-            if (CFG.AUTO_UPDATE) {
-              await sleep(30);
-              fireUpdateButtonLocal();
-              await sleep(CFG.STEP_DELAY_UPDATE);
-            }
-          } else {
-            await sleep(30);
-          }
-        } catch (err) {
-          console.warn(`[清标签] 第 ${i + 1} 项出错：`, err);
-        }
-      }
-
-      batchRunning = false;
-      setBtnState('idle', '清空标签');
-      showToast(`已清空 ${touched}/${items.length} 个 ID（共 ${totalCleared} 个标签）`, 3500);
-      console.log(`[清标签] 完成：${touched}/${items.length} 个 ID 有标签被清，共 ${totalCleared} 个标签`);
-    }
-
-    /* ---- 备选：一键删掉所有 region（会消失框） ---- */
-    async function deleteAllRegions() {
-      const ann = getAnnotation();
-      if (!ann || typeof ann.deleteAllRegions !== 'function') {
-        showToast('deleteAllRegions 不可用');
-        return;
-      }
-      const before = countRegions();
-      ann.deleteAllRegions();
-      const after = countRegions();
-      if (CFG.AUTO_UPDATE) {
-        await sleep(150);
-        fireUpdateButtonLocal();
-        await sleep(200);
-      }
-      showToast(`已删除 ${before - after} 个 region`, 2500);
-    }
-
-    function onBtnClick(e) {
-      e.preventDefault(); e.stopPropagation();
-      if (batchRunning) { showToast('正在清空中…'); return; }
-      clearAllTags();
-    }
-
-    function setBtnState(state, text) {
-      const running = state === 'running';
-      const buttons = [{ id: BTN_ID, label: '清空标签', person: null }, ...PERSON_BUTTONS];
-      for (const entry of buttons) {
-        const btn = document.getElementById(entry.id);
-        if (!btn) continue;
-        btn.disabled = running;
-        btn.style.opacity = running ? '0.75' : '1';
-        btn.style.cursor = running ? 'wait' : 'pointer';
-        btn.style.background = running ? '#f78989' : '#f56c6c';
-        btn.style.borderColor = running ? '#f78989' : '#f56c6c';
-        const label = entry.person === activeDeletePerson ? text || entry.label : entry.label;
-        if (btn.textContent !== label) btn.textContent = label;
-      }
-    }
-
-    function pickLabelGroup() {
-      for (const sel of MOUNT_SELECTORS) {
-        for (const el of document.querySelectorAll(sel)) {
-          if (el.closest('.lsf-outliner, .lsf-choice, dialog')) continue;
-          const r = el.getBoundingClientRect();
-          if (r.width === 0 && r.height === 0) continue;
-          // .lsf-labels_inline 在实际页面也用于单个比例标签，不能把按钮塞进 16:9。
-          let group = el, parent = el.parentElement;
-          for (let depth = 0; parent && depth < 4; depth++, parent = parent.parentElement) {
-            if (parent.matches('main, body, html')) break;
-            if (parent.matches('.lsf-labels') || parent.querySelectorAll('.lsf-labels').length > 1) {
-              group = parent;
-              break;
-            }
-          }
-          return group;
-        }
-      }
-      return null;
-    }
-
-    function pickMount() {
-      const group = pickLabelGroup();
-      if (!group || !group.parentElement) return null;
-      let bar = document.getElementById(ACTION_BAR_ID);
-      if (!bar) {
-        bar = document.createElement('div'); bar.id = ACTION_BAR_ID;
-        bar.setAttribute('role', 'toolbar'); bar.setAttribute('aria-label', '标签操作');
-        bar.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;gap:6px;box-sizing:border-box;max-width:100%;width:100%;flex:0 0 100%;clear:both;margin:10px 0 0;padding:0;';
-        for (const name of ['pointerdown', 'mousedown', 'click']) bar.addEventListener(name, event => event.stopPropagation());
-      }
-      if (bar.parentElement !== group.parentElement || bar.previousElementSibling !== group) group.after(bar);
-      return bar;
-    }
-
-    function applyBtnStyle(btn) {
-      btn.style.cssText = `
-        display:inline-flex;align-items:center;justify-content:center;
-        height:24px;padding:0 10px;margin:0;
-        border:1px solid #f56c6c;border-radius:11px;
-        background:#f56c6c;color:#fff;
-        font:12px/1 system-ui,-apple-system,"Segoe UI","PingFang SC",sans-serif;
-        font-weight:500;cursor:pointer;outline:none;user-select:none;
-        vertical-align:middle;transition:background .12s,border-color .12s,opacity .12s;
-        box-sizing:border-box;white-space:nowrap;
-      `;
-      btn.addEventListener('mouseenter', () => { if (!btn.disabled) { btn.style.background = '#f78989'; btn.style.borderColor = '#f78989'; } });
-      btn.addEventListener('mouseleave', () => { if (!btn.disabled) { btn.style.background = '#f56c6c'; btn.style.borderColor = '#f56c6c'; } });
-    }
-
-    function createButton() {
-      if (!document.body) return null;
-      const existing = document.getElementById(BTN_ID);
-      if (existing && currentMount && existing.parentElement === currentMount && currentMount.isConnected) {
-        btnEl = existing;
-        mountPersonButtons(currentMount);
-        return existing;
-      }
-      const mount = pickMount();
-      if (!mount) return null;
-      if (existing) { try { existing.parentElement.removeChild(existing); } catch (e) {} }
-      const btn = document.createElement('button');
-      btn.id = BTN_ID;
-      btn.type = 'button';
-      btn.textContent = '清空标签';
-      btn.title = '清空所有 ID 的标签（保留矩形框）';
-      applyBtnStyle(btn);
-      btn.addEventListener('click', onBtnClick);
-      btn.addEventListener('mousedown', (e) => e.stopPropagation());
-      btn.addEventListener('pointerdown', (e) => e.stopPropagation());
-      try { mount.appendChild(btn); } catch (e) { return null; }
-      currentMount = mount;
-      btnEl = btn;
-      mountPersonButtons(mount);
-      console.log(`[清标签按钮] 挂载到：${mount.className || mount.tagName}`);
-      return btn;
-    }
-
-    function mountPersonButtons(mount) {
-      let previous = document.getElementById(BTN_ID), created = false;
-      if (!previous || previous.parentElement !== mount) return;
-      for (const entry of PERSON_BUTTONS) {
-        let btn = document.getElementById(entry.id);
-        if (!btn) {
-          btn = document.createElement('button');
-          btn.id = entry.id; btn.type = 'button';
-          btn.textContent = entry.label; btn.title = entry.title;
-          applyBtnStyle(btn);
-          btn.addEventListener('click', event => {
-            event.preventDefault(); event.stopPropagation();
-            deletePerson(entry.person);
-          });
-          btn.addEventListener('mousedown', event => event.stopPropagation());
-          btn.addEventListener('pointerdown', event => event.stopPropagation());
-          created = true;
-        }
-        if (btn.parentElement !== mount || btn.previousElementSibling !== previous) previous.insertAdjacentElement('afterend', btn);
-        previous = btn;
-      }
-      if (created) setBtnState(batchRunning ? 'running' : 'idle', activeDeletePerson ? '删除中…' : batchRunning ? '清空中…' : '清空标签');
-    }
-
-    let watchTimer = null;
-    function scheduleWatch() {
-      if (watchTimer) return;
-      watchTimer = setTimeout(() => {
-        watchTimer = null;
-        const btn = document.getElementById(BTN_ID);
-        if (!btn) { btnEl = null; currentMount = null; createButton(); return; }
-        const wanted = pickMount();
-        if (wanted && btn.parentElement !== wanted) {
-          try { wanted.appendChild(btn); currentMount = wanted; } catch (e) {}
-        }
-        if (wanted) mountPersonButtons(wanted);
-      }, 120);
-    }
-
-    function watchMount() {
-      createButton();
-      if (!document.body) return;
-      new MutationObserver(scheduleWatch).observe(document.body, { childList: true, subtree: true });
-    }
-
-    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', watchMount);
-    else watchMount();
-
-    let bootTries = 0;
-    const bootTimer = setInterval(() => {
-      const btn = document.getElementById(BTN_ID);
-      const bar = document.getElementById(ACTION_BAR_ID);
-      if (btn && bar && bar.isConnected && btn.parentElement === bar) { clearInterval(bootTimer); return; }
-      bootTries++;
-      if (bootTries > 40) { clearInterval(bootTimer); return; }
-      createButton();
-    }, 500);
-
-    window.__CLEAR_TAGS = {
-      clearAll: clearAllTags,
-      deleteAll: deleteAllRegions,
-      deletePerson,
-      button: () => btnEl,
-      mount: () => currentMount,
-      remount: () => {
-        const btn = document.getElementById(BTN_ID);
-        if (btn) { try { btn.parentElement.removeChild(btn); } catch (e) {} }
-        btnEl = null; currentMount = null;
-        createButton();
-        return currentMount;
-      },
-      isRunning: () => batchRunning,
-      config: CFG,
-      annotation: getAnnotation,
-      regionCount: countRegions,
-      probeSelect() {
-        const ann = getAnnotation();
-        if (!ann) { console.log('annotation 不存在'); return; }
-        const candidates = [];
-        let proto = Object.getPrototypeOf(ann);
-        while (proto && proto !== Object.prototype) {
-          Object.getOwnPropertyNames(proto).forEach(n => {
-            if (/select|focus|active|current/i.test(n) && typeof ann[n] === 'function' && !candidates.includes(n)) {
-              candidates.push(n);
-            }
-          });
-          proto = Object.getPrototypeOf(proto);
-        }
-        console.log('可能用于切换 selected 的方法：', candidates);
-        console.log('提示：如果有 setSelected / selectArea 之类，就能不通过 outliner 点击切换 region');
-        return candidates;
-      },
-    };
-
-    console.log('[标签操作] v3.12.3 已加载：清空标签 / 删除人物-1 / 删除人物-2 | 调试：window.__CLEAR_TAGS');
   })();
 
   /* ============================================================
@@ -3764,6 +3252,7 @@
     ];
     const LEGACY_LABELS = { angleUp: '仰拍', angleLevel: '平拍', angleDown: '俯拍',
       single: '单人构图', multiple: '多人构图', available: '可用', unavailable: '不可用' };
+    const RETIRED_BUTTONS = new Set(['清空标签', '删除人物-1', '删除人物-2']);
     const defaults = Object.fromEntries(ACTIONS.map(action => [action.id, action.key]));
     const nativeKeys = new Map();
     const NAMED_KEYS = ['Tab', 'Space', 'Enter', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown',
@@ -3953,7 +3442,8 @@
         legacySettings = saved.version === 1;
         const descriptors = Array.isArray(saved.pageActions) ? saved.pageActions.slice(0, 300) : [];
         // 旧版同名“更新”可能指向任意面板，拆分后由用户重新绑定。
-        const valid = descriptors.filter(value => validDescriptor(value) && !(legacySettings &&
+        const valid = descriptors.filter(value => validDescriptor(value) &&
+          !(value.kind === 'button' && value.group === '标签操作' && RETIRED_BUTTONS.has(value.label)) && !(legacySettings &&
           value.kind === 'button' && /^(?:更新(?:数值|参数|任务|标注)?|(?:应用|保存)(?:数值|参数)|(?:update|save|apply)(?: (?:values?|parameters?|task|annotation))?)$/i.test(value.label)));
         const candidate = {};
         for (const descriptor of valid) ensurePageAction(descriptor);
