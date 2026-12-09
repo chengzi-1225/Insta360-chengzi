@@ -2,8 +2,8 @@
 // @name         insta360-IDswitching
 // @namespace    local.ls.toolkit
 // @author       chengzi
-// @version      3.21.6
-// @description  修复工具栏挤出原生Regions滚动区、底部轨迹不可见的问题；保留全部轨迹删除、原生撤回、默认预设和原版布局。
+// @version      3.21.7
+// @description  修复Regions列表重复显示两条滚动条的问题，保留原生滚动及底部完整可见；保留全部轨迹删除、原生撤回、默认预设和原版布局。
 // @updateURL    https://raw.githubusercontent.com/chengzi-1225/Insta360-chengzi/refs/heads/main/insta360-IDswitching.user.js
 // @downloadURL  https://raw.githubusercontent.com/chengzi-1225/Insta360-chengzi/refs/heads/main/insta360-IDswitching.user.js
 // @match        *://label.insta360.com/*
@@ -1291,6 +1291,17 @@
       .lsf-tabs[data-id-switch-scroll="1"]>.lsf-tabs__contents{flex:1 1 0%!important;
         min-height:0!important;min-width:0!important;height:auto!important;overflow:auto!important;
         overscroll-behavior:contain}
+      /* 原生虚拟列表自己负责滚动；外层不再生成第二条滚动条。
+         没有虚拟列表的旧面板仍沿用上面的普通滚动。 */
+      .lsf-tabs[data-id-switch-scroll="1"]>.lsf-tabs__contents:has(.lsf-outliner .lsf-tree-list-holder){
+        overflow:hidden!important}
+      /* 平台已有自绘滑块时，只隐藏同一列表的浏览器滑块，保留滚轮与原生拖动。 */
+      .lsf-tabs[data-id-switch-scroll="1"] .lsf-outliner
+        .lsf-tree-list:has(>.lsf-tree-list-scrollbar-vertical)>.lsf-tree-list-holder{
+        scrollbar-width:none!important}
+      .lsf-tabs[data-id-switch-scroll="1"] .lsf-outliner
+        .lsf-tree-list:has(>.lsf-tree-list-scrollbar-vertical)>.lsf-tree-list-holder::-webkit-scrollbar{
+        display:none!important}
     `;
     (document.head || document.documentElement).appendChild(style);
   }
