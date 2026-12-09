@@ -3,11 +3,13 @@
 涉及多个场景整合
 
 <!-- id-switching:start -->
-## ID 切换 v3.21.1
+## ID 切换 v3.21.2
 
-[安装 / 更新](https://raw.githubusercontent.com/chengzi-1225/Insta360-chengzi/main/insta360-IDswitching.user.js) · [使用说明](docs/id-switching.md) · [TXT 备份](docs/downloads/insta360-IDswitching-3.21.1.txt)
+[安装 / 更新](https://raw.githubusercontent.com/chengzi-1225/Insta360-chengzi/main/insta360-IDswitching.user.js) · [使用说明](docs/id-switching.md) · [TXT 备份](docs/downloads/insta360-IDswitching-3.21.2.txt)
 
 沿用 insta360-IDswitching 原版排版，自动读取当前项目的标签。首次只列出候选项，不自动勾选；手动选择按项目保存，新字段不自动加入范围。选择主体、杂物等标签后，A / D 在所选范围内逐条切换；S 或原按钮切换标签预设。“单条轨迹”遍历当前任务全部轨迹。
+
+快捷键窗口采用紧凑布局：播放与更新、导航与操作在顶部并排；标签区铺满宽度，桌面分两列、窄屏改为单列，减少大量标签造成的单侧空白。
 
 **快捷键设置的“标签选择”自动识别页面实际标签及 Choices 选项**，不再固定为七项；同名标签按所属字段区分，换项目后自动更新。读取、打开设置、扫描和保存均不勾选原生标签，可按需绑定、清空或恢复默认；已有原生按键会显示为默认。
 

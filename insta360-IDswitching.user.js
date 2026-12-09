@@ -2,8 +2,8 @@
 // @name         insta360-IDswitching
 // @namespace    local.ls.toolkit
 // @author       chengzi
-// @version      3.21.1
-// @description  沿用原版3.19.1布局，自动读取项目标签但不自动勾选，手动选择后逐条切换；保留字段整组设置、常显与快捷键。
+// @version      3.21.2
+// @description  自动识别页面标签但不自动勾选，紧凑双列快捷键设置；保留原版工具栏、逐条切换、字段整组设置及常显。
 // @updateURL    https://raw.githubusercontent.com/chengzi-1225/Insta360-chengzi/refs/heads/main/insta360-IDswitching.user.js
 // @downloadURL  https://raw.githubusercontent.com/chengzi-1225/Insta360-chengzi/refs/heads/main/insta360-IDswitching.user.js
 // @match        *://label.insta360.com/*
@@ -4165,7 +4165,7 @@
         #${DIALOG_ID} *,#${DIALOG_ID} *::before,#${DIALOG_ID} *::after{box-sizing:border-box}
         #${DIALOG_ID}::backdrop{background:#172c4666}
         #${DIALOG_ID} .shortcut-header{display:flex;align-items:flex-start;justify-content:space-between;
-          gap:16px;padding:21px 24px 16px;flex:0 0 auto}
+          gap:16px;padding:17px 20px 12px;flex:0 0 auto}
         #${DIALOG_ID} h2{margin:0 0 5px;font-size:19px;line-height:1.4;font-weight:650;color:#243a55}
         #${DIALOG_ID} p{margin:0;color:#8090a5;font-size:12px;line-height:1.65}
         #${DIALOG_ID} button{font:inherit;cursor:pointer;border:1px solid #d8e2ee;border-radius:6px;
@@ -4174,38 +4174,41 @@
         #${DIALOG_ID} button:focus-visible{outline:2px solid #287ce4;outline-offset:2px}
         #${DIALOG_ID} .shortcut-close{display:grid;place-items:center;flex:0 0 30px;width:30px;height:30px;
           padding:0;border-color:transparent;background:#f4f7fb;color:#8393a8;font-size:23px;font-weight:300;line-height:1}
-        #${DIALOG_ID} .shortcut-tips{display:flex;align-items:center;gap:6px 14px;flex-wrap:wrap;padding:0 24px 17px;
+        #${DIALOG_ID} .shortcut-tips{display:flex;align-items:center;gap:6px 14px;flex-wrap:wrap;padding:0 20px 13px;
           color:#8b9aaf;font-size:11px;flex:0 0 auto}
         #${DIALOG_ID} kbd{font:11px/1.4 ui-monospace,monospace;padding:1px 4px;border:1px solid #dfe7f1;
           border-radius:4px;background:#f7f9fc;color:#67809e}
         #${DIALOG_ID} .shortcut-body{min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;
-          padding:20px 24px;background:#f5f8fc;border-top:1px solid #e8eef5;border-bottom:1px solid #e8eef5}
-        #${DIALOG_ID} .shortcut-core-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:start}
-        #${DIALOG_ID} .shortcut-section{min-width:0;padding:16px;border:1px solid #e0e8f2;border-radius:9px;background:#fff}
-        #${DIALOG_ID} .shortcut-media-section{grid-column:1/-1}
-        #${DIALOG_ID} .shortcut-feature-section{margin-top:16px}
+          padding:16px 20px;background:#f5f8fc;border-top:1px solid #e8eef5;border-bottom:1px solid #e8eef5}
+        #${DIALOG_ID} .shortcut-core-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:start}
+        #${DIALOG_ID} .shortcut-section{min-width:0;padding:14px;border:1px solid #e0e8f2;border-radius:9px;background:#fff}
+        #${DIALOG_ID} .shortcut-choices-section{grid-column:1/-1}
+        #${DIALOG_ID} .shortcut-choices-section .shortcut-rows{grid-template-columns:repeat(2,minmax(0,1fr));column-gap:24px}
+        #${DIALOG_ID} .shortcut-choices-section .shortcut-row:nth-child(2){border-top:0}
+        #${DIALOG_ID} .shortcut-choices-section .shortcut-empty{grid-column:1/-1}
+        #${DIALOG_ID} .shortcut-feature-section{margin-top:14px}
         #${DIALOG_ID} .shortcut-feature-row{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:46px}
         #${DIALOG_ID} .shortcut-feature-description{min-width:0}
         #${DIALOG_ID} .shortcut-feature-description strong{display:block;color:#49617e;font-size:12px;font-weight:500;line-height:1.5}
         #${DIALOG_ID} .shortcut-feature-description small{display:block;margin-top:2px;color:#94a3b7;font-size:10px;line-height:1.5}
         #${DIALOG_ID} .shortcut-angle-toggle{flex:0 0 auto;color:#526780;background:#fff}
         #${DIALOG_ID} .shortcut-angle-toggle[aria-pressed=true]{border-color:#a8c5e7;background:#edf5ff;color:#287bd6}
-        #${DIALOG_ID} .shortcut-section-heading{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px}
+        #${DIALOG_ID} .shortcut-section-heading{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px}
         #${DIALOG_ID} h3{font-size:13px;font-weight:650;margin:0;color:#3d5573}
         #${DIALOG_ID} .shortcut-section-count{font-size:10px;white-space:nowrap;color:#7e92ac;background:#f0f4f9;padding:2px 6px;border-radius:4px}
         #${DIALOG_ID} .shortcut-rows{display:grid;gap:0}
-        #${DIALOG_ID} .shortcut-row{display:grid;grid-template-columns:minmax(0,1fr) 132px 34px;
-          align-items:center;gap:8px;min-height:58px;padding:9px 0;border-top:1px solid #f0f3f8}
-        #${DIALOG_ID} .shortcut-row:first-child{border-top:0;padding-top:3px}
+        #${DIALOG_ID} .shortcut-row{display:grid;grid-template-columns:minmax(0,1fr) 112px 30px;
+          align-items:center;gap:8px;min-height:50px;padding:7px 0;border-top:1px solid #f0f3f8}
+        #${DIALOG_ID} .shortcut-row:first-child{border-top:0}
         #${DIALOG_ID} .shortcut-description{min-width:0}
         #${DIALOG_ID} .shortcut-description label{display:block;color:#49617e;font-size:12px;font-weight:500;line-height:1.5;overflow-wrap:anywhere;cursor:pointer}
         #${DIALOG_ID} .shortcut-description small{display:block;margin-top:2px;font-size:10px;color:#94a3b7;line-height:1.5;overflow-wrap:anywhere}
-        #${DIALOG_ID} input{width:100%;min-width:0;height:34px;border:1px solid #d5dfec;border-radius:6px;
+        #${DIALOG_ID} input{width:100%;min-width:0;height:32px;border:1px solid #d5dfec;border-radius:6px;
           padding:5px 7px;background:#f8fafd;color:#355a87;font:600 12px/1.4 ui-monospace,monospace;text-align:center;cursor:pointer}
         #${DIALOG_ID} input::placeholder{font-weight:400;color:#acb8c9}
         #${DIALOG_ID} input:focus{outline:2px solid #84b3ed;outline-offset:1px;border-color:#82afe7;background:#fff}
         #${DIALOG_ID} .shortcut-clear{padding:4px 0;border-color:transparent;background:transparent;color:#99a8bb;font-size:11px;white-space:nowrap}
-        #${DIALOG_ID} .shortcut-page-section{margin-top:16px}
+        #${DIALOG_ID} .shortcut-page-section{margin-top:14px}
         #${DIALOG_ID} .shortcut-page-summary{display:flex;align-items:center;gap:10px;cursor:pointer;list-style:none;user-select:none}
         #${DIALOG_ID} .shortcut-page-summary::-webkit-details-marker{display:none}
         #${DIALOG_ID} .shortcut-page-title{margin-right:auto;font-size:13px;font-weight:650;color:#3d5573}
@@ -4222,7 +4225,7 @@
         #${DIALOG_ID} .shortcut-page-rows .shortcut-row{grid-template-columns:minmax(0,1fr) 168px 34px}
         #${DIALOG_ID} .shortcut-description .shortcut-unavailable{color:#b48d61}
         #${DIALOG_ID} .shortcut-empty{text-align:center;padding:24px 8px!important;color:#96a5b9}
-        #${DIALOG_ID} .shortcut-bottom{flex:0 0 auto;padding:14px 24px;background:#fff}
+        #${DIALOG_ID} .shortcut-bottom{flex:0 0 auto;padding:12px 20px;background:#fff}
         #${DIALOG_ID} [role=alert]{margin:0 0 12px;padding:9px 11px;border:1px solid #f0d6d3;border-radius:6px;
           background:#fff6f5;font-size:12px;color:#b4544c;overflow-wrap:anywhere}
         #${DIALOG_ID} [role=alert]:empty{display:none}
@@ -4236,6 +4239,8 @@
           #${DIALOG_ID} .shortcut-tips{padding:0 16px 14px;gap:5px 12px;font-size:10px}
           #${DIALOG_ID} .shortcut-body{padding:14px}
           #${DIALOG_ID} .shortcut-core-grid{grid-template-columns:minmax(0,1fr);gap:12px}
+          #${DIALOG_ID} .shortcut-choices-section .shortcut-rows{grid-template-columns:minmax(0,1fr)}
+          #${DIALOG_ID} .shortcut-choices-section .shortcut-row:nth-child(2){border-top:1px solid #f0f3f8}
           #${DIALOG_ID} .shortcut-section{padding:14px}
           #${DIALOG_ID} .shortcut-row,#${DIALOG_ID} .shortcut-page-rows .shortcut-row{grid-template-columns:minmax(0,1fr) 122px 30px;gap:6px}
           #${DIALOG_ID} .shortcut-bottom{padding:12px 14px}
@@ -4269,7 +4274,7 @@
         ['navigation', '导航与操作', ACTIONS.filter(action => action.group !== 'media')],
         ['choices', '标签选择', []],
       ]) {
-        const section = document.createElement('section'); section.className = `shortcut-section${id === 'media' ? ' shortcut-media-section' : ''}`;
+        const section = document.createElement('section'); section.className = `shortcut-section shortcut-${id}-section`;
         const heading = document.createElement('div'); heading.className = 'shortcut-section-heading';
         const name = document.createElement('h3'); name.id = `__shortcuts_${id}_title`; name.textContent = text;
         section.setAttribute('aria-labelledby', name.id);
