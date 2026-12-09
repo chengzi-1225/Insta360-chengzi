@@ -2,8 +2,8 @@
 // @name         insta360-IDswitching
 // @namespace    local.ls.toolkit
 // @author       chengzi
-// @version      3.21.5
-// @description  一键删除当前任务全部带标签轨迹（含隐藏项），支持原生整批撤回；自动识别页面标签，保留默认预设、原版布局、逐条切换和常显。
+// @version      3.21.6
+// @description  修复工具栏挤出原生Regions滚动区、底部轨迹不可见的问题；保留全部轨迹删除、原生撤回、默认预设和原版布局。
 // @updateURL    https://raw.githubusercontent.com/chengzi-1225/Insta360-chengzi/refs/heads/main/insta360-IDswitching.user.js
 // @downloadURL  https://raw.githubusercontent.com/chengzi-1225/Insta360-chengzi/refs/heads/main/insta360-IDswitching.user.js
 // @match        *://label.insta360.com/*
@@ -1271,9 +1271,35 @@
 
   // 所有入口放在页签下方的独立工具区，适配窄侧栏并保留原生页签布局。
   let outlinerHeaderControls = null;
+  function fitOutlinerViewport(outliner) {
+    const contents = outliner?.closest('.lsf-tabs__contents'), tabs = contents?.parentElement;
+    const owner = tabs?.classList.contains('lsf-tabs') ? tabs : null;
+    for (const previous of document.querySelectorAll('[data-id-switch-scroll]')) {
+      if (previous !== owner) previous.removeAttribute('data-id-switch-scroll');
+    }
+    if (!owner) return;
+    if (owner.getAttribute('data-id-switch-scroll') !== '1') owner.setAttribute('data-id-switch-scroll', '1');
+    if (document.getElementById('__id_switch_scroll_style')) return;
+    const style = document.createElement('style'); style.id = '__id_switch_scroll_style';
+    style.textContent = `
+      .lsf-tabs[data-id-switch-scroll="1"]{display:flex!important;flex-direction:column!important;
+        height:100%;min-height:0!important;overflow:hidden!important}
+      .lsf-tabs[data-id-switch-scroll="1"]>:not(.lsf-tabs__contents){flex:0 0 auto!important}
+      .lsf-tabs[data-id-switch-scroll="1"]>#__id_switch_toolbar{flex:0 1 auto!important;
+        max-height:max(56px,calc(100% - 160px));min-height:0!important;overflow-y:auto!important;
+        overscroll-behavior:contain}
+      .lsf-tabs[data-id-switch-scroll="1"]>.lsf-tabs__contents{flex:1 1 0%!important;
+        min-height:0!important;min-width:0!important;height:auto!important;overflow:auto!important;
+        overscroll-behavior:contain}
+    `;
+    (document.head || document.documentElement).appendChild(style);
+  }
   function ensureOutlinerToolbar() {
     const outliner = Array.from(document.querySelectorAll('.lsf-outliner'))
       .find(node => !node.closest('.lsf-panel-tabs__ghost-tab'));
+    // 工具栏位于页签与原生内容之间，原来的 calc(100% - 页签高度) 不再适用。
+    // 用剩余高度约束原生内容，由平台自身重算虚拟列表和滚动条；不移动轨迹节点。
+    fitOutlinerViewport(outliner);
     if (!outliner) {
       for (const id of ['__id_switch_toolbar', '__id_switch_header_controls']) {
         const previous = document.getElementById(id);
