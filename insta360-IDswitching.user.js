@@ -2,8 +2,8 @@
 // @name         insta360-IDswitching
 // @namespace    local.ls.toolkit
 // @author       chengzi
-// @version      3.21.0
-// @description  沿用原版3.19.1布局，自动读取项目标签并逐条切换；字段整组切换可在设置内开启，保留常显与快捷键。
+// @version      3.21.1
+// @description  沿用原版3.19.1布局，自动读取项目标签但不自动勾选，手动选择后逐条切换；保留字段整组设置、常显与快捷键。
 // @updateURL    https://raw.githubusercontent.com/chengzi-1225/Insta360-chengzi/refs/heads/main/insta360-IDswitching.user.js
 // @downloadURL  https://raw.githubusercontent.com/chengzi-1225/Insta360-chengzi/refs/heads/main/insta360-IDswitching.user.js
 // @match        *://label.insta360.com/*
@@ -1498,8 +1498,14 @@
     let PRESET_RATIOS = projectFields.presets(fieldContext);
     const presetKeys = new Set(PRESET_RATIOS.map(ratio => ratio.key));
 
+    function normalizePresetSelection(selected, multiple, keys) {
+      const chosen = selected === 'all' ? [...keys] : selected === MULTI_KEY ?
+        [...new Set(multiple.filter(key => keys.has(key)))] : keys.has(selected) ? [selected] : [];
+      return { selected: selected === 'track' ? 'track' : chosen.length > 1 ? MULTI_KEY : chosen[0] || NONE_KEY, multiple: chosen };
+    }
+
     function loadRatios() {
-      const fallback = { custom: [], removed: [], selected: 'all', multiple: [] };
+      const fallback = { custom: [], removed: [], selected: NONE_KEY, multiple: [] };
       try {
         const saved = JSON.parse(RATIO_STORAGE_KEY && localStorage.getItem(RATIO_STORAGE_KEY) || 'null');
         if (!saved || saved.version !== 1 || !Array.isArray(saved.custom) || saved.custom.length > MAX_CUSTOM_RATIOS) return fallback;
@@ -1511,9 +1517,12 @@
           keys.add(ratio.key); custom.push(ratio);
         }
         const multiple = Array.isArray(saved.multiple) ? [...new Set(saved.multiple.filter(key => keys.has(key)))] : [];
-        const selected = saved.selected === MULTI_KEY ? (multiple.length > 1 ? MULTI_KEY : multiple[0] || 'all') :
-          saved.selected === 'all' || saved.selected === 'track' || saved.selected === NONE_KEY || keys.has(saved.selected) ? saved.selected : 'all';
-        return { custom, removed, selected, multiple };
+        const selection = normalizePresetSelection(saved.selected, multiple, keys);
+        // 旧版显式保存的全选转成固定集合，之后新读取的字段不会自动加入。
+        if (saved.selected === 'all') {
+          try { persistRatios(custom, selection.selected, new Set(removed), selection.multiple); } catch (e) {}
+        }
+        return { custom, removed, ...selection };
       } catch (e) { return fallback; }
     }
 
@@ -1701,7 +1710,7 @@
       return commitRatios(customRatios, selection, true, removedPresetKeys, ordered);
     }
     function togglePreset(key, checked) {
-      if (key === 'track') {setMode(checked ? 'track' : 'ratio');return;}
+      if (key === 'track') {setMode(checked ? 'track' : ratioModeId(NONE_KEY));return;}
       const keys = new Set(checkedPresetKeys());
       if (key === 'all') {
         keys.clear();
@@ -1823,12 +1832,12 @@
       try {
         const saved = STORAGE_KEY && localStorage.getItem(STORAGE_KEY);
         if (saved) {
-          const i = MODES.findIndex(m => m.id === saved);
+          const i = MODES.findIndex(m => m.id === (saved === 'ratio' ? ratioModeId(selectedRatio) : saved));
           if (i >= 0) return i;
-          if (saved.startsWith('ratio:')) return MODES.findIndex(m => m.id === 'ratio');
         }
       } catch (e) {}
-      return MODES.findIndex(m=>m.id==='ratio');
+      const selected = MODES.findIndex(m=>m.id===ratioModeId(selectedRatio));
+      return selected >= 0 ? selected : MODES.findIndex(m=>m.ratioKey===NONE_KEY);
     }
     function saveMode(m) {
       if (m.ratioKey) selectedRatio = m.ratioKey;
@@ -1847,12 +1856,15 @@
       const presets=projectFields.presets(next);
       const changedProject=next.key!==fieldContext.key;
       if(changedProject || JSON.stringify(presets)!==JSON.stringify(PRESET_RATIOS)) {
-        const previous=currentMode()?.id;PRESET_RATIOS=presets;presetKeys.clear();presets.forEach(p=>presetKeys.add(p.key));
+        const previous=currentMode()?.ratioKey, previousKeys=checkedPresetKeys();
+        PRESET_RATIOS=presets;presetKeys.clear();presets.forEach(p=>presetKeys.add(p.key));
         fieldContext=next;RATIO_STORAGE_KEY=next.key ? next.key+':presets' : null;STORAGE_KEY=next.key ? next.key+':mode' : null;
         if(changedProject) {const saved=loadRatios();customRatios=saved.custom;selectedRatio=saved.selected;selectedMultiple=saved.multiple;removedPresetKeys=new Set(saved.removed);grouped=loadGroupSwitching();}
-        MODES=buildModes();modeIndex=changedProject ? loadSavedMode() : MODES.findIndex(m=>m.id===previous);
-        if(modeIndex<0)modeIndex=MODES.findIndex(m=>m.id==='ratio');
+        else {const selection=normalizePresetSelection(previous,previousKeys,new Set(allRatios().map(p=>p.key)));selectedRatio=selection.selected;selectedMultiple=selection.multiple;}
+        MODES=buildModes();modeIndex=changedProject ? loadSavedMode() : MODES.findIndex(m=>m.id===ratioModeId(selectedRatio));
+        if(modeIndex<0)modeIndex=MODES.findIndex(m=>m.ratioKey===NONE_KEY);
         selectedRatio=currentMode().ratioKey;navigationAnchor=null;refreshGroupSwitchButton();
+        if(!changedProject)saveMode(currentMode());
       } else fieldContext=next;
       return true;
     }
@@ -1975,6 +1987,7 @@
     function setMode(idOrLabel) {
       if(navigationBusy())return currentMode().id;
       const requested = idOrLabel === '比例·非人物' ? 'ratio' : idOrLabel;
+      if(requested==='ratio') {selectPresetKeys(new Set(allRatios().map(p=>p.key)));return currentMode().id;}
       const i = MODES.findIndex(m => m.id === requested || m.label === requested);
       if (i < 0) { showToast(`未知模式：${idOrLabel}`, 1500); return currentMode().id; }
       modeIndex = i;
@@ -2038,7 +2051,7 @@
       const available = [...PRESET_RATIOS.filter(ratio => !removed.has(ratio.key)), ...custom];
       const ratioKeys = new Set(available.map(ratio => ratio.key));
       const nextMultiple = [...new Set(multiple.filter(value => ratioKeys.has(value)))];
-      if (key === MULTI_KEY && nextMultiple.length < 2) key = nextMultiple[0] || 'all';
+      if (key === MULTI_KEY && nextMultiple.length < 2) key = nextMultiple[0] || NONE_KEY;
       if (key !== 'all' && key !== 'track' && key !== MULTI_KEY && key !== NONE_KEY && !available.some(ratio => ratio.key === key)) return false;
       try { persistRatios(custom, key, removed, nextMultiple); }
       catch (error) {
@@ -2050,9 +2063,9 @@
       customRatios = custom; selectedRatio = key; removedPresetKeys = removed; selectedMultiple = nextMultiple;
       MODES = buildModes();
       const nextMode = activate || previousMode === ratioModeId(MULTI_KEY) ? ratioModeId(key) : previousMode;
-      // 删除正在使用的比例预设后，回到全部比例。
+      // 当前选择失效时保持未选择，避免读取或删除预设后自动勾选其他项。
       modeIndex = Math.max(0, MODES.findIndex(mode => mode.id === nextMode));
-      if (!MODES.some(mode => mode.id === nextMode)) modeIndex = MODES.findIndex(mode => mode.id === 'ratio');
+      if (!MODES.some(mode => mode.id === nextMode)) modeIndex = MODES.findIndex(mode => mode.ratioKey === NONE_KEY);
       setMode(currentMode().id);
       refreshRatioList();
       return true;
@@ -2064,7 +2077,7 @@
       const removed = new Set(removedPresetKeys);
       if (presetKeys.has(key)) removed.add(key);
       const custom = customRatios.filter(value => value.key !== key);
-      if (commitRatios(custom, selectedRatio === key ? 'all' : selectedRatio, false, removed)) {
+      if (commitRatios(custom, selectedRatio === key ? NONE_KEY : selectedRatio, false, removed)) {
         ratioFeedback(`已删除预设 ${ratio.label}，标注框保持不变。`, false);
         showToast(`已删除预设 ${ratio.label}`, 1600);
       }
@@ -2394,6 +2407,8 @@
       modes: () => {syncFields();return MODES.map(m => ({ id: m.id, label: m.label,field:m.field,value:m.value }));},
       groupRule: () => {
         if (!syncFields() || currentMode().id === 'track') return null;
+        // 仅读取候选项时不应用字段筛选，也不代用户选中第一条标注。
+        if (currentMode().ratioKey === NONE_KEY) return () => true;
         const match = currentMode().matchRegion;
         // 空预设没有当前条，避免残留上一个预设的标注；常显规则仍独立生效。
         return grouped || !editing.regions(editing.annotation()).some(match) ? match : null;
@@ -3746,15 +3761,11 @@
       { id: 'updateValues', label: '更新数值', key: '', group: 'media', description: '应用相机参数', run: () => window.__OUTLINER.updateValues() },
       { id: 'updateTask', label: '更新任务', key: '', group: 'media', description: '更新当前任务', run: () => window.__OUTLINER.updateTask() },
       { id: 'deleteSelected', label: '删除选中框', key: 'Shift+Delete', run: () => window.__REGION_DELETE.run() },
-      ...[
-        ['angleUp', '仰拍', 'Q'], ['angleLevel', '平拍', ''], ['angleDown', '俯拍', ''],
-        ['single', '单人构图', ''], ['multiple', '多人构图', ''],
-        ['available', '可用', ''], ['unavailable', '不可用', ''],
-      ].map(([id, label, key]) => ({ id, label, key, choice: label })),
     ];
+    const LEGACY_LABELS = { angleUp: '仰拍', angleLevel: '平拍', angleDown: '俯拍',
+      single: '单人构图', multiple: '多人构图', available: '可用', unavailable: '不可用' };
     const defaults = Object.fromEntries(ACTIONS.map(action => [action.id, action.key]));
-    const nativeKeys = new Map(ACTIONS.filter(action => action.choice).map(action =>
-      [action.id, new Set(action.key ? [action.key] : [])]));
+    const nativeKeys = new Map();
     const NAMED_KEYS = ['Tab', 'Space', 'Enter', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown',
       'Home', 'End', 'PageUp', 'PageDown', 'Insert', 'Minus', 'Equal', 'BracketLeft', 'BracketRight',
       'Backslash', 'Semicolon', 'Quote', 'Comma', 'Period', 'Slash', 'Backquote', 'Delete', 'Backspace'];
@@ -3762,8 +3773,10 @@
     let previousFocus = null, legacySettings = false;
     const nativeHintDisplay = new WeakMap();
     const pageActions = new Map();
-    let scanStatus = null, pageRows = null, searchInput = null;
-    const allActions = () => [...ACTIONS, ...pageActions.values()];
+    let legacyLabelBindings = {};
+    let scanStatus = null, pageRows = null, searchInput = null, labelRows = null, labelCount = null;
+    const storedActions = () => [...ACTIONS, ...pageActions.values()];
+    const allActions = () => storedActions().filter(action => !action.page || action.page.kind === 'button' || action.matches > 0);
 
     function baseKey(value) {
       if (typeof value !== 'string') return null;
@@ -3813,7 +3826,12 @@
     }
     function nodeName(node, kind) {
       if (kind === 'choice') return choiceName(node.closest('.lsf-choice'), node);
-      if (kind === 'label') return normalizeText(node.querySelector('.lsf-label__text')?.textContent || node.textContent);
+      if (kind === 'label') {
+        const text = node.querySelector('.lsf-label__text');
+        if (text) return normalizeText(text.textContent);
+        const copy = node.cloneNode(true); copy.querySelectorAll('.lsf-hint,.lsf-label__hotkey,sup').forEach(el=>el.remove());
+        return normalizeText(copy.textContent);
+      }
       const labelled = (node.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)
         .map(id => document.getElementById(id)?.textContent || '').join(' ');
       const direct = normalizeText(node.getAttribute('aria-label') || labelled);
@@ -3824,8 +3842,14 @@
       return normalizeText(copy.textContent) || normalizeText(node.getAttribute('title'));
     }
     function groupName(node, kind) {
-      const choice = node.closest('.lsf-choice'), input = choice?.querySelector('input');
-      if (input) return normalizeText(choiceName(choice, input));
+      if (kind !== 'button') {
+        let fiber = getReactFiber(node.closest('.lsf-choice,.lsf-label') || node);
+        for (let depth=0;fiber&&depth<40;depth++,fiber=fiber.return) {
+          const item=fiber.memoizedProps?.item;
+          const field=['label','choice'].includes(item?.type) ? item.parent : item?.isControlTag ? item : null;
+          if (field?.name) return normalizeText([field.alias,field.name].filter(Boolean).join(' · '));
+        }
+      }
       const group = node.closest('.lil-gui.root, .dg.main, .lsf-choices, .lsf-labels, [role="toolbar"], section, fieldset, .ipm-panel');
       const label = group ? normalizeText(group.getAttribute('aria-label') || group.querySelector('h2,h3,h4,h5,legend,.lsf-header')?.textContent) : '';
       const update = kind === 'button' ? pageTargets.updateKind(node) : '';
@@ -3844,22 +3868,26 @@
         typeof value.group === 'string' && value.group.length <= 160;
     }
     function pageId(descriptor) { return 'page:' + encodeURIComponent(descriptorKey(descriptor)); }
+    function labelCandidates(includeHidden = false) {
+      const result = [];
+      const allowed = node => !node.closest('.lsf-outliner-item,dialog,.ant-modal,.lsf-panel-tabs__ghost-tab,[inert]');
+      for (const node of document.querySelectorAll('.lsf-label.lsf-label_clickable, .lsf-label')) {
+        if (allowed(node) && (includeHidden || visible(node))) result.push([node, 'label']);
+      }
+      for (const node of document.querySelectorAll('.lsf-choice input[type="checkbox"], .lsf-choice input[type="radio"]')) {
+        if (allowed(node) && (includeHidden || visible(node.closest('.lsf-choice')))) result.push([node, 'choice']);
+      }
+      return result;
+    }
     function candidates() {
       const result = [];
       for (const node of document.querySelectorAll(BUTTONS)) {
-        if (node.closest('.lsf-outliner-item, #__shortcuts_dialog, #__id_switch_header_controls') ||
+        if (node.closest('.lsf-outliner-item, .lsf-label, .lsf-choice, #__shortcuts_dialog, #__id_switch_header_controls') ||
             ['__delete_selected_regions_btn', '__outliner_mode_btn'].includes(node.id) || node.matches('[data-history-action]') ||
             ['上一个 ID', '下一个 ID'].includes(node.getAttribute('aria-label'))) continue;
         if (visible(node)) result.push([node, 'button']);
       }
-      for (const node of document.querySelectorAll('.lsf-label.lsf-label_clickable, .lsf-label')) {
-        if (!node.closest('.lsf-outliner-item') && visible(node)) result.push([node, 'label']);
-      }
-      for (const node of document.querySelectorAll('.lsf-choice input[type="checkbox"], .lsf-choice input[type="radio"]')) {
-        const name = choiceName(node.closest('.lsf-choice'), node);
-        if (!ACTIONS.some(action => action.choice === name) && visible(node.closest('.lsf-choice'))) result.push([node, 'choice']);
-      }
-      return result;
+      return result.concat(labelCandidates());
     }
     function disabled(node) {
       return pageTargets.disabled(node);
@@ -3873,30 +3901,35 @@
       return pageActions.get(id);
     }
     function scanPage() {
-      for (const action of pageActions.values()) { action.matches = 0; action.available = 0; }
+      discoverChoices();
+      for (const action of pageActions.values()) if (action.page.kind === 'button') { action.matches = 0; action.available = 0; }
       for (const [node, kind] of candidates()) {
+        if (kind !== 'button') continue;
         const descriptor = describe(node, kind);
         if (!descriptor) continue;
         const action = ensurePageAction(descriptor);
         action.matches++; if (!disabled(node)) action.available++;
       }
       for (const [id, action] of pageActions) {
-        if (!action.matches && !overrides[id] && !draft?.[id]) { pageActions.delete(id); delete defaults[id]; }
+        if (action.page.kind === 'button' && !action.matches && !Object.hasOwn(overrides,id) && !draft?.[id]) { pageActions.delete(id); delete defaults[id]; }
       }
-      if (draft) for (const action of pageActions.values()) if (!(action.id in draft)) draft[action.id] = overrides[action.id] || '';
+      if (draft) for (const action of allActions()) if (!(action.id in draft)) draft[action.id] = bindings()[action.id] || '';
+      renderLabelRows();
       renderPageRows();
       return Array.from(pageActions.values(), ({ id, label, page, matches, available }) => ({ id, label, group: page.group, matches, available }));
     }
     function clickPage(action) {
       const key = descriptorKey(action.page);
-      const matches = candidates().filter(([node, kind]) => {
+      const targets = action.page.kind === 'button' ? candidates() : labelCandidates(true);
+      const matches = targets.filter(([node, kind]) => {
         const description = describe(node, kind);
         return description && descriptorKey(description) === key;
       }).map(([node]) => node);
       if (matches.length !== 1) {
         showToast(matches.length ? `“${action.label}”有多个同名目标，暂未执行` : `当前页面未找到“${action.label}”`); return;
       }
-      if (disabled(matches[0])) { showToast(`“${action.label}”当前不可用`); return; }
+      const target = action.page.kind === 'choice' ? matches[0].closest('.lsf-choice') : matches[0];
+      if (!visible(target) || disabled(matches[0])) { showToast(`“${action.label}”当前不可用`); return; }
       matches[0].click();
     }
 
@@ -3924,7 +3957,12 @@
           value.kind === 'button' && /^(?:更新(?:数值|参数|任务|标注)?|(?:应用|保存)(?:数值|参数)|(?:update|save|apply)(?: (?:values?|parameters?|task|annotation))?)$/i.test(value.label)));
         const candidate = {};
         for (const descriptor of valid) ensurePageAction(descriptor);
-        for (const action of allActions()) {
+        for (const [id] of Object.entries(LEGACY_LABELS)) {
+          if (!Object.hasOwn(saved.bindings,id)) continue;
+          const value=canonical(saved.bindings[id]);
+          if(value!==null && !(legacySettings&&value==='Space'))legacyLabelBindings[id]=value;
+        }
+        for (const action of storedActions()) {
           if (!Object.prototype.hasOwnProperty.call(saved.bindings, action.id)) continue;
           const value = canonical(saved.bindings[action.id]);
           if (value === null) return;
@@ -3945,58 +3983,60 @@
     }
 
     function discoverChoices() {
-      let changed = false;
-      for (const choice of document.querySelectorAll('.lsf-choice')) {
-        const input = choice.querySelector('input[type="checkbox"], input[type="radio"]');
-        if (!input) continue;
-        const name = choiceName(choice, input), action = ACTIONS.find(action => action.choice === name);
-        if (!action) continue;
-        const found = [];
-        for (const hint of choice.querySelectorAll('.lsf-hint:not(.ls-toolkit-custom-hint)')) {
+      const foundKeys = new Map();
+      for(const action of pageActions.values())if(action.page.kind!=='button'){action.matches=0;action.available=0;}
+      nativeKeys.clear();
+      for (const [node,kind] of labelCandidates(true)) {
+        const descriptor=describe(node,kind);if(!descriptor)continue;
+        const action=ensurePageAction(descriptor), root=kind==='choice'?node.closest('.lsf-choice'):node;
+        action.matches++;if(visible(root)&&!disabled(node))action.available++;
+        const found=foundKeys.get(action.id)||new Set();
+        for (const hint of root.querySelectorAll('.lsf-hint:not(.ls-toolkit-custom-hint),.lsf-label__hotkey')) {
           const text = (hint.textContent || '').trim().replace(/^\[/, '').replace(/\]$/, '');
           const chord = canonical(text);
-          if (chord) found.push(chord);
+          if (chord) found.add(chord);
         }
-        if (!found.length) continue;
-        nativeKeys.set(action.id, new Set(found));
-        const preferred = found.find(key => !ACTIONS.some(other => !other.choice && other.key === key)) || '';
-        if (defaults[action.id] !== preferred) { defaults[action.id] = preferred; changed = true; }
+        foundKeys.set(action.id,found);
       }
-      if (changed && window.__OUTLINER) window.__OUTLINER.refreshButton();
+      const active=Array.from(pageActions.values()).filter(action=>action.page.kind!=='button'&&action.matches);
+      for(const action of active){
+        const found=foundKeys.get(action.id)||new Set();nativeKeys.set(action.id,found);
+        defaults[action.id]=action.matches===1 ? [...found].find(key=>!ACTIONS.some(other=>other.key===key)&&
+          active.filter(other=>foundKeys.get(other.id)?.has(key)).length===1)||'' : '';
+        const legacy=Object.entries(LEGACY_LABELS).find(([,label])=>label===action.label);
+        if(legacy && Object.hasOwn(legacyLabelBindings,legacy[0]) && !Object.hasOwn(overrides,action.id) &&
+            active.filter(other=>other.label===action.label).length===1 && action.matches===1) {
+          overrides[action.id]=legacyLabelBindings[legacy[0]];
+        }
+        if(draft && !(action.id in draft))draft[action.id]=bindings()[action.id]||'';
+      }
+      for(const [id,action] of pageActions)if(action.page.kind!=='button'&&!action.matches&&!Object.hasOwn(overrides,id)&&!Object.hasOwn(draft||{},id)){
+        pageActions.delete(id);delete defaults[id];
+      }
+      renderLabelRows();
     }
 
     function updateChoiceHints() {
       const config = bindings();
-      for (const choice of document.querySelectorAll('.lsf-choice')) {
-        const input = choice.querySelector('input[type="checkbox"], input[type="radio"]');
-        if (!input) continue;
-        const action = ACTIONS.find(action => action.choice === choiceName(choice, input));
+      for (const [node,kind] of labelCandidates(true)) {
+        const descriptor=describe(node,kind),action=descriptor&&pageActions.get(pageId(descriptor));
         if (!action) continue;
+        const root=kind==='choice'?node.closest('.lsf-choice'):node;
         const changed = Object.prototype.hasOwnProperty.call(overrides, action.id);
-        for (const hint of choice.querySelectorAll('.lsf-hint:not(.ls-toolkit-custom-hint)')) {
+        for (const hint of root.querySelectorAll('.lsf-hint:not(.ls-toolkit-custom-hint),.lsf-label__hotkey')) {
           if (!nativeHintDisplay.has(hint)) nativeHintDisplay.set(hint, hint.style.display);
           const display = changed ? 'none' : nativeHintDisplay.get(hint);
           if (hint.style.display !== display) hint.style.display = display;
         }
-        let hint = choice.querySelector('.ls-toolkit-custom-hint');
+        let hint = root.querySelector('.ls-toolkit-custom-hint');
         if (!changed) { if (hint) hint.remove(); continue; }
         if (!hint) {
           hint = document.createElement('sup'); hint.className = 'lsf-hint ls-toolkit-custom-hint';
-          (input.closest('label') || choice).appendChild(hint);
+          (kind==='choice' ? node.closest('label') || root : root).appendChild(hint);
         }
         const text = `[${config[action.id] || '未绑定'}]`;
         if (hint.textContent !== text) hint.textContent = text;
       }
-    }
-
-    function clickChoice(name) {
-      const inputs = [];
-      for (const choice of document.querySelectorAll('.lsf-choice')) {
-        const input = choice.querySelector('input[type="checkbox"], input[type="radio"]');
-        if (input && choiceName(choice, input) === name && !input.disabled && input.getClientRects().length &&
-            !input.closest('[hidden], [aria-hidden="true"]')) inputs.push(input);
-      }
-      if (inputs.length === 1) inputs[0].click();
     }
 
     function mountButton() {
@@ -4018,7 +4058,7 @@
       if (!dialog || !draft) return;
       for (const input of dialog.querySelectorAll('[data-shortcut-id]')) input.value = draft[input.dataset.shortcutId] || '';
       for (const hint of dialog.querySelectorAll('[data-default-id]')) {
-        const action = ACTIONS.find(action => action.id === hint.dataset.defaultId);
+        const action = allActions().find(action => action.id === hint.dataset.defaultId);
         hint.textContent = `${action?.description ? action.description + ' · ' : ''}默认：${defaults[hint.dataset.defaultId] || '未绑定'}`;
       }
       errorNode.textContent = '';
@@ -4041,7 +4081,7 @@
         const status = action.matches > 1 ? `同名 ${action.matches} 个，暂不可执行` :
           !action.matches ? '当前页未找到' : !action.available ? '当前不可用' :
           ({ button: '页面按钮', label: '标注标签', choice: '标签选项' })[action.page.kind];
-        hint.textContent = [action.page.group, status].filter(Boolean).join(' · ');
+        hint.textContent = [action.page.group, status, action.page.kind !== 'button' ? `默认：${defaults[action.id]||'未绑定'}` : ''].filter(Boolean).join(' · ');
         if (action.matches !== 1 || !action.available) hint.className = 'shortcut-unavailable';
         row.dataset.pageActionId = action.id; label.title = hint.textContent;
       } else hint.dataset.defaultId = action.id;
@@ -4051,22 +4091,33 @@
       return row;
     }
 
+    function renderLabelRows() {
+      if(!labelRows)return;
+      const actions=Array.from(pageActions.values()).filter(action=>action.page.kind!=='button'&&action.matches);
+      const signature=JSON.stringify(actions.map(action=>[action.id,action.matches,action.available,defaults[action.id]]));
+      if(labelRows.dataset.signature===signature)return;
+      labelRows.dataset.signature=signature;labelRows.replaceChildren();
+      labelCount.textContent=`${actions.length} 项`;
+      for(const action of actions){const row=actionRow(action);row.querySelector('input').value=(draft||bindings())[action.id]||'';labelRows.appendChild(row);}
+      if(!actions.length){const empty=document.createElement('p');empty.className='shortcut-empty';empty.textContent='当前页面尚无可识别的标签，标签出现后自动更新。';labelRows.appendChild(empty);}
+    }
+
     function renderPageRows() {
       if (!pageRows) return;
       const filter = normalizeText(searchInput.value).toLocaleLowerCase();
       pageRows.replaceChildren();
-      const actions = Array.from(pageActions.values()).filter(action =>
+      const actions = Array.from(pageActions.values()).filter(action => action.page.kind === 'button' &&
         `${action.label} ${action.page.group}`.toLocaleLowerCase().includes(filter));
       actions.sort((a, b) => Number(!!(draft?.[b.id] || overrides[b.id])) - Number(!!(draft?.[a.id] || overrides[a.id])));
       for (const action of actions) {
         const row = actionRow(action); row.querySelector('input').value = draft?.[action.id] || '';
         pageRows.appendChild(row);
       }
-      const count = Array.from(pageActions.values()).filter(action => action.matches).length;
+      const count = Array.from(pageActions.values()).filter(action => action.page.kind==='button'&&action.matches).length;
       scanStatus.textContent = `发现 ${count} 项 · 显示 ${actions.length} 项`;
       if (!actions.length) {
         const empty = document.createElement('p'); empty.className = 'shortcut-empty';
-        empty.textContent = filter ? '没有匹配项，试试其他名称' : '当前页没有可识别的按钮或标签';
+        empty.textContent = filter ? '没有匹配项，试试其他名称' : '当前页没有可识别的按钮';
         pageRows.appendChild(empty);
       }
     }
@@ -4079,12 +4130,22 @@
     function saveSettings() {
       const problem = conflict(draft);
       if (problem) { errorNode.textContent = problem; return; }
-      const candidate = {};
-      for (const action of allActions()) if (draft[action.id] !== defaults[action.id]) candidate[action.id] = draft[action.id];
-      const pageDescriptors = Array.from(pageActions.values()).filter(action => candidate[action.id]).map(action => action.page);
+      const candidate = { ...overrides, ...legacyLabelBindings };
+      for (const action of allActions()) {
+        if(action.page?.kind!=='button') {
+          const legacy=Object.entries(LEGACY_LABELS).find(([,label])=>label===action.label);
+          if(legacy && allActions().filter(other=>other.page&&other.label===action.label).length===1) {
+            delete candidate[legacy[0]];
+          }
+        }
+        if (draft[action.id] !== defaults[action.id]) candidate[action.id] = draft[action.id];
+        else delete candidate[action.id];
+      }
+      const pageDescriptors = Array.from(pageActions.values()).filter(action => Object.hasOwn(candidate,action.id)).map(action => action.page);
       try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ version: 2, bindings: candidate, pageActions: pageDescriptors })); }
       catch (e) { errorNode.textContent = '浏览器未能保存设置，请检查此站点的存储权限。原快捷键仍然有效。'; return; }
       overrides = candidate;
+      for(const id of Object.keys(legacyLabelBindings))if(!Object.hasOwn(candidate,id))delete legacyLabelBindings[id];
       legacySettings = false;
       updateChoiceHints();
       window.__OUTLINER.refreshButton();
@@ -4205,8 +4266,8 @@
       const core = document.createElement('div'); core.className = 'shortcut-core-grid';
       for (const [id, text, actions] of [
         ['media', '播放与更新', ACTIONS.filter(action => action.group === 'media')],
-        ['navigation', '导航与操作', ACTIONS.filter(action => !action.choice && action.group !== 'media')],
-        ['choices', '标签选择', ACTIONS.filter(action => action.choice)],
+        ['navigation', '导航与操作', ACTIONS.filter(action => action.group !== 'media')],
+        ['choices', '标签选择', []],
       ]) {
         const section = document.createElement('section'); section.className = `shortcut-section${id === 'media' ? ' shortcut-media-section' : ''}`;
         const heading = document.createElement('div'); heading.className = 'shortcut-section-heading';
@@ -4215,9 +4276,11 @@
         const count = document.createElement('span'); count.className = 'shortcut-section-count'; count.textContent = `${actions.length} 项`;
         heading.append(name, count);
         const rows = document.createElement('div'); rows.className = 'shortcut-rows';
+        if(id==='choices'){labelRows=rows;labelCount=count;}
         for (const action of actions) rows.appendChild(actionRow(action));
         section.append(heading, rows); core.appendChild(section);
       }
+      renderLabelRows();
       const featureSection = document.createElement('section'); featureSection.className = 'shortcut-section shortcut-feature-section';
       const featureHeading = document.createElement('div'); featureHeading.className = 'shortcut-section-heading';
       const featureTitle = document.createElement('h3'); featureTitle.textContent = '辅助功能';
@@ -4241,13 +4304,13 @@
       featureSection.appendChild(groupRow);
       const pageSection = document.createElement('details'); pageSection.className = 'shortcut-section shortcut-page-section';
       const pageHeading = document.createElement('summary'); pageHeading.className = 'shortcut-page-summary';
-      const pageTitle = document.createElement('span'); pageTitle.className = 'shortcut-page-title'; pageTitle.textContent = '页面按钮与标签';
+      const pageTitle = document.createElement('span'); pageTitle.className = 'shortcut-page-title'; pageTitle.textContent = '页面按钮';
       pageTitle.id = '__shortcuts_page_title'; pageSection.setAttribute('aria-labelledby', pageTitle.id);
       const pageBadge = document.createElement('span'); pageBadge.className = 'shortcut-section-count'; pageBadge.textContent = '按需使用';
       pageHeading.append(pageTitle, pageBadge);
-      const scanHelp = document.createElement('p'); scanHelp.textContent = '打开时自动扫描当前页面。搜索名称后录制按键，未绑定项不会触发操作。';
+      const scanHelp = document.createElement('p'); scanHelp.textContent = '打开时自动扫描页面按钮。标签在上方“标签选择”自动识别；读取不会勾选标签。';
       const scanTools = document.createElement('div'); scanTools.className = 'shortcut-scan-tools';
-      searchInput = document.createElement('input'); searchInput.type = 'search'; searchInput.placeholder = '搜索按钮或标签';
+      searchInput = document.createElement('input'); searchInput.type = 'search'; searchInput.placeholder = '搜索页面按钮';
       searchInput.setAttribute('aria-label', '搜索页面按钮'); searchInput.addEventListener('input', renderPageRows);
       const rescan = document.createElement('button'); rescan.type = 'button'; rescan.textContent = '重新扫描';
       rescan.setAttribute('aria-label', '重新扫描页面按钮'); rescan.addEventListener('click', () => { scanPage(); refreshFields(); });
@@ -4311,7 +4374,7 @@
       if (!chord) return;
       const config = bindings(), action = allActions().find(action => config[action.id] === chord);
       // 即使旧原生键不再绑定任何动作，也要拦截，避免页面继续勾选原标签。
-      const oldNative = Array.from(nativeKeys).some(([id, keys]) => keys.has(chord) && config[id] !== chord);
+      const oldNative = Array.from(nativeKeys).some(([id, keys]) => keys.has(chord) && Object.hasOwn(overrides,id) && config[id] !== chord);
       // 改绑后也拦截旧删框键，避免浏览器的 Shift+Delete 剪切再次触发平台删除。
       const oldDelete = chord === 'Shift+Delete' && config.deleteSelected !== chord;
       if (!action && !oldNative && !oldDelete) return;
@@ -4323,7 +4386,6 @@
       if (window.__CLEAR_TAGS && window.__CLEAR_TAGS.isRunning()) return;
       if (action.playback) pageTargets.playPause(playback);
       else if (action.page) clickPage(action);
-      else if (action.choice) clickChoice(action.choice);
       else action.run();
     }, true);
 
