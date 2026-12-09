@@ -2,8 +2,8 @@
 // @name         insta360-IDswitching
 // @namespace    local.ls.toolkit
 // @author       chengzi
-// @version      3.21.4
-// @description  自动识别页面标签，默认预设独立记忆，临时切换和标签重新读取不取消勾选；保留原版工具栏、逐条切换、字段整组设置及常显。
+// @version      3.21.5
+// @description  一键删除当前任务全部带标签轨迹（含隐藏项），支持原生整批撤回；自动识别页面标签，保留默认预设、原版布局、逐条切换和常显。
 // @updateURL    https://raw.githubusercontent.com/chengzi-1225/Insta360-chengzi/refs/heads/main/insta360-IDswitching.user.js
 // @downloadURL  https://raw.githubusercontent.com/chengzi-1225/Insta360-chengzi/refs/heads/main/insta360-IDswitching.user.js
 // @match        *://label.insta360.com/*
@@ -1298,7 +1298,7 @@
         #__id_switch_preset_row,#__id_switch_action_row{display:flex!important;flex-wrap:wrap!important;
           align-items:center!important;gap:6px!important;min-width:0!important;max-width:100%!important;
           width:100%!important;box-sizing:border-box!important}
-        #__id_switch_action_row{display:grid!important;grid-template-columns:minmax(0,1fr) auto;gap:7px!important}
+        #__id_switch_action_row{display:grid!important;grid-template-columns:minmax(0,1fr) auto auto;gap:7px!important}
         #__id_switch_header_controls #__outliner_ratio_controls{display:flex!important;
           align-items:center!important;width:100%!important;max-width:100%!important;
           min-width:0!important;margin:0!important;box-sizing:border-box!important;white-space:normal!important}
@@ -3156,33 +3156,64 @@
     console.log('[标签同步] v3.16.2 已加载：默认关闭，开关位于快捷键设置');
   })();
 
-  // 原生删除：固定本次选择，整组放进一条编辑历史，不依赖列表序号或显隐缓存。
+  // 原生删除：固定本次模型目标，整批放进一条编辑历史，不依赖列表序号或显隐缓存。
   (function moduleRegionDeletion() {
     if (window.__REGION_DELETE) return;
-    const BUTTON_ID = '__delete_selected_regions_btn', LOCK = '__ls_toolkit_delete_selected';
-    let running = false, button = null, timer = null;
+    const BUTTON_ID = '__delete_selected_regions_btn', ALL_BUTTON_ID = '__delete_all_tracks_btn';
+    const LOCK = '__ls_toolkit_delete_selected';
+    const LABEL_TYPES = new Set(['labels', 'rectanglelabels', 'polygonlabels', 'ellipselabels',
+      'keypointlabels', 'brushlabels', 'hypertextlabels', 'paragraphlabels', 'timelinelabels', 'videorectanglelabels']);
+    const SHAPE_TYPES = new Set(['rectangle', 'polygon', 'ellipse', 'keypoint', 'brush', 'videorectangle']);
+    let running = false, button = null, allButton = null, timer = null;
     const readOnly = node => !!node && (node.readonly === true || node.locked === true ||
       node.isReadOnly === true || typeof node.isReadOnly === 'function' && node.isReadOnly());
-    function state() {
+    const values = value => value == null ? [] : typeof value === 'string' ? [value] :
+      typeof value.values === 'function' ? Array.from(value.values()) :
+      typeof value[Symbol.iterator] === 'function' ? Array.from(value) : [];
+    const hasText = value => values(value).some(label => typeof label === 'string' && label.trim());
+    function labeledTrack(region) {
+      if (!region || region.classification || region.isClassification === true ||
+          /^(?:relation|relationregion)$/i.test(region.type || '')) return false;
+      if (hasText(region.labels)) return true;
+      return values(region.results).some(result => {
+        const type = String(result.type || '').toLowerCase(), value = result.value || {};
+        if (LABEL_TYPES.has(type)) return hasText(result.mainValue ?? value[type] ?? value.labels);
+        return SHAPE_TYPES.has(type) && hasText(value.labels);
+      });
+    }
+    function context() {
+      const ctx = projectFields.context(), task = ctx.store?.task;
+      return { ann: ctx.ann, project: ctx.key, pending: ctx.pending, route: location.href,
+        task, taskId: task?.id ?? ctx.store?.taskId ?? ctx.store?.task_id };
+    }
+    function sameContext(before) {
+      const now = context();
+      return !now.pending && now.ann === before.ann && now.project === before.project &&
+        now.route === before.route && now.task === before.task && now.taskId === before.taskId;
+    }
+    function state(kind = 'selected') {
       const ann = editing.annotation(), all = editing.regions(ann);
+      const allTracks = kind === 'allTracks';
       // 新版平台的多选保存在 annotation.selectedRegions；旧显隐脚本的共享接口可能只返回高亮项。
       const selected = ann?.selectedRegions;
-      const targets = (selected?.length ? Array.from(selected).filter(r => all.includes(r)) :
+      const targets = allTracks ? all.filter(labeledTrack) : (selected?.length ? Array.from(selected).filter(r => all.includes(r)) :
         editing.selectedRegions(ann, all)).filter(r => !r.classification);
       let reason = '';
       if (running || window.__CLEAR_TAGS?.isRunning()) reason = '正在处理，请稍候';
-      else if (!ann || !targets.length) reason = '先在列表或画布选中要删除的框';
-      else if (readOnly(ann) || targets.some(readOnly)) reason = '选中项包含只读或锁定框';
+      else if (!ann || !targets.length) reason = allTracks ? '当前任务没有带标签的轨迹' : '先在列表或画布选中要删除的框';
+      else if (allTracks && context().pending) reason = '任务正在加载，请稍候';
+      else if (readOnly(ann) || targets.some(readOnly)) reason = allTracks ? '轨迹中包含只读或锁定项' : '选中项包含只读或锁定框';
       else if (editing.drawing(ann) || ann.history?.isFrozen) reason = '完成当前绘制或调整后再删除';
+      else if (allTracks && (typeof ann.history?.freeze !== 'function' || typeof ann.history?.unfreeze !== 'function')) reason = '当前页面没有可用的原生撤回，请等待编辑器加载';
       else if (targets.some(r => typeof r.deleteRegion !== 'function')) reason = '选中项没有可用的原生删除方法';
       return { ann, targets, reason };
     }
-    async function run() {
-      const { ann, targets, reason } = state();
+    async function run(kind = 'selected') {
+      const { ann, targets, reason } = state(kind);
       if (reason) { showToast(reason); return 0; }
       window.__OUTLINER?.rememberSelection?.();
-      const history = ann.history, route = location.href;
-      let locked = false, deleted = 0;
+      const history = ann.history, before = context(), allTracks = kind === 'allTracks';
+      let locked = false, deleted = 0, stopped = '';
       running = true;
       // 避免删框后标签同步把来源写到另一项上。
       window.__ANGLE_INHERIT?.pauseForHistory?.();
@@ -3192,19 +3223,28 @@
           history.freeze(LOCK); locked = true;
         }
         for (const region of targets.slice().reverse()) {
-          if (editing.annotation() !== ann || location.href !== route) break;
+          if (!sameContext(before)) { stopped = '任务或标注已切换'; break; }
           if (!editing.regions(ann).includes(region)) continue;
-          await region.deleteRegion();
-          if (!editing.regions(ann).includes(region)) deleted++;
+          if (readOnly(ann) || readOnly(region) || editing.drawing(ann)) { stopped = '编辑状态已改变'; break; }
+          let failed = false;
+          try { await region.deleteRegion(); }
+          catch (error) { failed = true; console.warn('[删除轨迹]', error); }
+          const removed = !editing.regions(ann).includes(region);
+          if (removed) deleted++;
+          if (failed || !removed) { stopped = failed ? '平台未完成删除' : '原生删除未生效'; break; }
         }
       } catch (error) {
-        console.warn('[删除选中框]', error);
+        stopped = '平台未完成删除';
+        console.warn('[删除轨迹]', error);
       } finally {
         try { if (locked) history.unfreeze(LOCK); }
+        catch (error) { stopped = '请检查原生历史状态'; console.warn('[删除轨迹历史]', error); }
         finally { running = false; editing.refresh(); refresh(); }
       }
       window.__SELECTED_VISIBILITY?.refresh();
-      showToast(deleted ? `已删除 ${deleted} 个框，可用原生撤回恢复` : '框未删除，请检查平台状态', 2200);
+      const item = allTracks ? '条轨迹' : '个框';
+      showToast((deleted ? `已删除 ${deleted} ${item}，可用原生撤回恢复` : '未删除，请检查平台状态') +
+        (stopped ? `；已停止：${stopped}` : ''), 2600);
       return deleted;
     }
     function refresh() {
@@ -3226,13 +3266,29 @@
       const key = window.__LS_SHORTCUTS?.hint('deleteSelected') || '';
       const title = current.reason || `删除当前选中的 ${current.targets.length} 个框${key ? ` · ${key}` : ''}，可原生撤回`;
       if (button.title !== title) button.title = title;
+      if (!allButton) {
+        allButton = document.createElement('button'); allButton.id = ALL_BUTTON_ID; allButton.type = 'button';
+        allButton.setAttribute('aria-label', '删除全部轨迹');
+        allButton.style.cssText = button.style.cssText;
+        allButton.addEventListener('mousedown', event => event.preventDefault());
+        allButton.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); run('allTracks'); });
+      }
+      const allCopy = document.getElementById(ALL_BUTTON_ID);
+      if (allCopy && allCopy !== allButton) allCopy.replaceWith(allButton);
+      if (allButton.parentElement !== toolbar.actions || button.nextElementSibling !== allButton) button.after(allButton);
+      const allState = state('allTracks'), allLabel = `删除全部轨迹 (${allState.targets.length})`;
+      if (allButton.textContent !== allLabel) allButton.textContent = allLabel;
+      if (allButton.disabled !== !!allState.reason) allButton.disabled = !!allState.reason;
+      const allTitle = allState.reason || `删除当前任务全部 ${allState.targets.length} 条带标签轨迹（含隐藏项），一次原生撤回可恢复`;
+      if (allButton.title !== allTitle) allButton.title = allTitle;
     }
     function schedule() {
       if (timer !== null) return;
       timer = setTimeout(() => { timer = null; refresh(); }, 80);
     }
-    window.__REGION_DELETE = { run, refresh, isRunning: () => running,
-      state: () => { const s = state(); return { count: s.targets.length, reason: s.reason, running }; } };
+    const summary = kind => { const s = state(kind); return { count: s.targets.length, reason: s.reason, running }; };
+    window.__REGION_DELETE = { run, runAllTracks: () => run('allTracks'), refresh, isRunning: () => running,
+      state: () => summary('selected'), allTracksState: () => summary('allTracks') };
     function start() {
       refresh(); setInterval(refresh, 500);
       document.addEventListener('click', schedule, true);
