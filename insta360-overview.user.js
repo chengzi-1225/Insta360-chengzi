@@ -2,8 +2,8 @@
 // @name         Insta360 项目概览工具箱
 // @namespace    https://label.insta360.com/
 // @author       chengzi
-// @version      4.6.9
-// @description  项目概览与跳过数据统计、精简原生卡片、项目权限、成员快速分配与卡片隐藏
+// @version      4.7.1
+// @description  项目概览与跳过数据统计、精简原生卡片、项目权限、成员快速分配与卡片隐藏；与平台同名功能直接覆盖，不并存
 // @match        *://label.insta360.com/*
 // @updateURL    https://raw.githubusercontent.com/chengzi-1225/Insta360-chengzi/refs/heads/main/insta360-overview.user.js
 // @downloadURL  https://raw.githubusercontent.com/chengzi-1225/Insta360-chengzi/refs/heads/main/insta360-overview.user.js
@@ -955,29 +955,61 @@
     'REVIEWED_ACCEPTED', 'REVIEWED_REJECTED',
     'APPEALED', 'APPEAL_ACCEPTED', 'APPEAL_REJECTED',
     'ACCEPTANCE_ACCEPTED', 'ACCEPTANCE_REJECTED',
-    'REWORK', 'REPAIR'
+    'REWORK', 'REPAIR', 'COMPLETED'
   ];
   var STATUS_LABELS = {
     PENDING_ANNOTATION: '待标注', ANNOTATED: '已提交',
     REVIEWED_ACCEPTED: '审核通过', REVIEWED_REJECTED: '审核驳回',
-    APPEALED: '已申诉', APPEAL_ACCEPTED: '申诉通过', APPEAL_REJECTED: '申诉拒绝',
-    ACCEPTANCE_ACCEPTED: '验收通过', ACCEPTANCE_REJECTED: '验收拒绝',
-    REWORK: '返工', REPAIR: '返修', reworkTotal: '总返工量'
+    APPEALED: '申诉中', APPEAL_ACCEPTED: '申诉通过', APPEAL_REJECTED: '申诉驳回',
+    ACCEPTANCE_ACCEPTED: '验收通过', ACCEPTANCE_REJECTED: '验收驳回',
+    REWORK: '返工中', REPAIR: '返修', COMPLETED: '已完成', reworkTotal: '总返工量'
   };
+  /*
+    平台的「State(状态)」筛选下拉现在给的是中文标签（待标注 / 已提交 / 审核通过 /
+    审核驳回 / 申诉中 / 申诉通过 / 申诉驳回 / 验收通过 / 验收驳回 / 返工中 / 已完成），
+    前端自己把中文标签翻成状态码再发给后端。所以候选值必须中文在前、英文兜底：
+    值控件是下拉时按中文标签点选，是纯输入框时再退回英文状态码。
+    注意平台已没有独立的「返修」状态，返修并入「返工中」。
+  */
   var FILTER_VALUE_CANDIDATES = {
-    PENDING_ANNOTATION: ['CREATED', 'PENDING', 'created'],
-    ANNOTATED:          ['ANNOTATED', 'annotated'],
-    REVIEWED_ACCEPTED:  ['REVIEWED_ACCEPTED', 'reviewed_accepted'],
-    REVIEWED_REJECTED:  ['REVIEWED_REJECTED', 'reviewed_rejected'],
-    REWORK:             ['REWORK', 'rework'],
-    reworkTotal:        ['REWORK', 'rework'],
-    REPAIR:             ['REPAIR', 'repair', 'REPAIRED', 'repaired', '修复']
+    PENDING_ANNOTATION: ['待标注', 'CREATED', 'PENDING'],
+    ANNOTATED:          ['已提交', 'ANNOTATED'],
+    REVIEWED_ACCEPTED:  ['审核通过', 'REVIEWED_ACCEPTED'],
+    REVIEWED_REJECTED:  ['审核驳回', 'REVIEWED_REJECTED'],
+    REWORK:             ['返工中', 'REWORK'],
+    reworkTotal:        ['返工中', 'REWORK'],
+    REPAIR:             ['返工中', 'REPAIR', 'REPAIRED'],
+    APPEALED:           ['申诉中', 'APPEALED'],
+    APPEAL_ACCEPTED:    ['申诉通过', 'APPEAL_ACCEPTED'],
+    APPEAL_REJECTED:    ['申诉驳回', 'APPEAL_REJECTED'],
+    ACCEPTANCE_ACCEPTED:['验收通过', 'ACCEPTANCE_ACCEPTED'],
+    ACCEPTANCE_REJECTED:['验收驳回', 'ACCEPTANCE_REJECTED'],
+    COMPLETED:          ['已完成', 'COMPLETED']
   };
   var FILTERABLE = {
     PENDING_ANNOTATION: 1, ANNOTATED: 1,
     REVIEWED_ACCEPTED: 1, REVIEWED_REJECTED: 1,
     REWORK: 1, reworkTotal: 1,
-    REPAIR: 1, SKIPPED: 1
+    REPAIR: 1, SKIPPED: 1, COMPLETED: 1
+  };
+  /*
+    有些概览数字不是「当前状态」而是「计数类指标」，用 State(状态) 筛选对不上号：
+    卡片的「已标注」= 提交过标注的任务数（497），而 State=已提交 只算还停在已提交状态的
+    任务（297），点进去条数会少一截。这类数字改按平台的 Number 字段筛，实测与卡片完全一致：
+      Annotations(标注数量) > 0        → 已标注
+      Cancelled(取消数量) > 0          → 跳过数据
+      Reviews Accepted(审核通过数量) > 0 → 已审核（State 筛选刚好也一致，仍走状态）
+      Reviews Rejected(审核驳回数量) > 0 → 审核驳回（同上）
+  */
+  var METRIC_FILTERS = {
+    ANNOTATED: {
+      field: /^(?:annotations?(?:\s*[(（]\s*标注数量\s*[)）])?|标注数量)$/i,
+      value: '0'
+    },
+    SKIPPED: {
+      field: /^(?:(?:cancelled|canceled)(?:[\s_]*annotations)?(?:\s*[(（]\s*取消数量\s*[)）])?|取消数量)$/i,
+      value: '0'
+    }
   };
   var STATUS_ALIASES = {
     PENDING: 'PENDING_ANNOTATION', PENDING_ANNOTATION: 'PENDING_ANNOTATION',
@@ -993,10 +1025,11 @@
     REPAIR: 'REPAIR', REPAIRING: 'REPAIR', REPAIRED: 'REPAIR',
     '已提交': 'ANNOTATED', '待标注': 'PENDING_ANNOTATION',
     '审核通过': 'REVIEWED_ACCEPTED', '审核驳回': 'REVIEWED_REJECTED',
-    '审核未通过': 'REVIEWED_REJECTED', '已申诉': 'APPEALED',
-    '申诉通过': 'APPEAL_ACCEPTED', '申诉拒绝': 'APPEAL_REJECTED',
-    '验收通过': 'ACCEPTANCE_ACCEPTED', '验收拒绝': 'ACCEPTANCE_REJECTED',
-    '返工': 'REWORK', '返修': 'REPAIR', '返工/返修': 'REWORK'
+    '审核未通过': 'REVIEWED_REJECTED', '已申诉': 'APPEALED', '申诉中': 'APPEALED',
+    '申诉通过': 'APPEAL_ACCEPTED', '申诉拒绝': 'APPEAL_REJECTED', '申诉驳回': 'APPEAL_REJECTED',
+    '验收通过': 'ACCEPTANCE_ACCEPTED', '验收拒绝': 'ACCEPTANCE_REJECTED', '验收驳回': 'ACCEPTANCE_REJECTED',
+    '返工': 'REWORK', '返工中': 'REWORK', '返修': 'REPAIR', '返工/返修': 'REWORK',
+    '已完成': 'COMPLETED'
   };
   function log() { if (!DEBUG) return; try { console.log.apply(console, ['[概览]'].concat([].slice.call(arguments))); } catch (e) {} }
 
@@ -1014,7 +1047,8 @@
     { key: 'PENDING_ANNOTATION',  label: '待标注',   short: '待标注',   color: '#8c8c8c', kind: 'status' },
     { key: 'REVIEWED_REJECTED',   label: '审核驳回', short: '审核驳回', color: '#ff4d4f', kind: 'status' },
     { key: 'ACCEPTANCE_ACCEPTED', label: '验收通过', short: '验收通过', color: '#52c41a', kind: 'status' },
-    { key: 'ACCEPTANCE_REJECTED', label: '验收拒绝', short: '验收拒绝', color: '#ff4d4f', kind: 'status' }
+    { key: 'ACCEPTANCE_REJECTED', label: '验收拒绝', short: '验收拒绝', color: '#ff4d4f', kind: 'status' },
+    { key: 'COMPLETED',           label: '已完成',   short: '已完成',   color: '#722ed1', kind: 'status' }
   ];
   var FIELD_MAP = {};
   for (var fi = 0; fi < FIELD_DEFS.length; fi++) FIELD_MAP[FIELD_DEFS[fi].key] = FIELD_DEFS[fi];
@@ -2171,6 +2205,9 @@
       appendFeatureSwitch('显示成员分配', window.__INSTA360_SUITE__.featureEnabled('member-assignment'), function (enabled) {
         window.__INSTA360_SUITE__.setFeatureEnabled('member-assignment', enabled);
       });
+      appendFeatureSwitch('覆盖平台同名入口', window.__INSTA360_SUITE__.featureEnabled('native-override'), function (enabled) {
+        window.__INSTA360_SUITE__.setFeatureEnabled('native-override', enabled);
+      });
 
       for (var i = 0; i < FIELD_DEFS.length; i++) {
         var def = FIELD_DEFS[i];
@@ -3237,6 +3274,117 @@
     if (!valCol) return null;
     return valCol.querySelector('input.dm-input, input[type="text"], input[type="number"]');
   }
+  /*
+    有些字段（例如 State(状态)）的值控件不是输入框，而是「已选 / 候选」两列的可搜索
+    多选下拉：点候选里的中文标签即生效，没有 Apply 按钮。这里把那一套找出来并点选。
+  */
+  function findValueSelect(panel) {
+    var valCol = panel.querySelector('.dm-filter-line__column.dm-value, .dm-value');
+    if (!valCol) return null;
+    if (valCol.querySelector('input.dm-input, input[type="text"], input[type="number"]')) return null;
+    /* 必须拿到真正的可点触发器：.dm-select 是外层壳，点它不会展开下拉 */
+    return valCol.querySelector('.dm-select__selected, .dm-dropdown__trigger') || valCol.querySelector('.dm-select');
+  }
+  function normalizeOptionLabel(text) {
+    return String(text || '')
+      .replace(/__Cici__\S+/g, '')
+      .replace(/\(\d+\)$/, '')
+      .replace(/[\s\u3000]+/g, '')
+      .replace(/[（）]/g, '')
+      .toLowerCase();
+  }
+  /*
+    平台的 .dm-dropdown 都是挂在 body 上的独立浮层，字段 / 操作 / 值三种下拉长得像。
+    只有「值」那种是多选转运框（内含 .dm-select__transfer），用这个特征把它们区分开，
+    避免在字段下拉里找中文状态标签。
+  */
+  function findOpenOptionPanel(requireTransfer) {
+    var drops = document.querySelectorAll('.dm-dropdown');
+    var fallback = null;
+    for (var i = 0; i < drops.length; i++) {
+      var drop = drops[i];
+      if (drop.offsetParent === null) continue;
+      if (drop.querySelector('.dm-filters')) continue;
+      if (!drop.querySelectorAll('.dm-select__option').length) continue;
+      if (drop.querySelector('.dm-select__transfer')) return drop;
+      if (!fallback) fallback = drop;
+    }
+    return requireTransfer ? null : fallback;
+  }
+  function dismissPlainDropdowns() {
+    var drops = document.querySelectorAll('.dm-dropdown');
+    for (var i = 0; i < drops.length; i++) {
+      var drop = drops[i];
+      if (drop.offsetParent === null) continue;
+      if (drop.querySelector('.dm-filters')) continue;
+      if (drop.querySelector('.dm-select__transfer')) continue;
+      if (!drop.querySelectorAll('.dm-select__option').length) continue;
+      try {
+        (drop.querySelector('.dm-select__option') || drop).dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27, which: 27, bubbles: true })
+        );
+      } catch (e) {}
+    }
+  }
+  function isPickedOption(el) {
+    return !!(el && el.closest && el.closest('.dm-select__panel_picked'));
+  }
+  async function openValueSelect(trigger) {
+    var panel = findOpenOptionPanel(true);
+    if (panel) return panel;
+    if (!trigger) return null;
+    dismissPlainDropdowns();
+    await sleep(120);
+    trigger.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    trigger.click();
+    for (var i = 0; i < 14; i++) {
+      await sleep(80);
+      panel = findOpenOptionPanel(true);
+      if (panel) return panel;
+    }
+    return null;
+  }
+  async function closeValueSelect(trigger) {
+    if (!findOpenOptionPanel(true)) return;
+    if (trigger) { trigger.click(); await sleep(150); }
+    if (findOpenOptionPanel(true)) {
+      var panel = findOpenOptionPanel(true);
+      var target = panel.querySelector('input') || panel;
+      try {
+        target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27, which: 27, bubbles: true }));
+      } catch (e) {}
+      await sleep(150);
+    }
+  }
+  /* 按候选值顺序在「候选」列里找一个能点的项；点中即返回 true（多选列表通常只选一个值） */
+  async function pickTransferOption(trigger, candidates) {
+    for (var i = 0; i < candidates.length; i++) {
+      var want = normalizeOptionLabel(candidates[i]);
+      if (!want) continue;
+      var panel = await openValueSelect(trigger);
+      if (!panel) return false;
+      var options = panel.querySelectorAll('.dm-select__option');
+      var hit = null;
+      for (var j = 0; j < options.length; j++) {
+        if (isPickedOption(options[j])) continue;
+        if (normalizeOptionLabel(options[j].textContent) === want) { hit = options[j]; break; }
+      }
+      if (!hit) {
+        for (var k = 0; k < options.length; k++) {
+          if (isPickedOption(options[k])) continue;
+          var label = normalizeOptionLabel(options[k].textContent);
+          if (label && (label.indexOf(want) !== -1 || want.indexOf(label) !== -1)) { hit = options[k]; break; }
+        }
+      }
+      if (!hit) continue;
+      log('选中值下拉项：', (hit.textContent || '').trim());
+      hit.click();
+      await sleep(220);
+      await closeValueSelect(trigger);
+      return true;
+    }
+    return false;
+  }
   function hasFilterRow(panel) {
     return !!panel.querySelector('.dm-filter-line__column.dm-field, .dm-filter-line__column.dm-value');
   }
@@ -3273,8 +3421,9 @@
     return false;
   }
   async function autoFillFilter(intent) {
-    var isSkipped = intent.code === 'SKIPPED';
-    var candidates = isSkipped ? ['0'] : (intent.candidates || [intent.filterValue || intent.code]);
+    var metric = METRIC_FILTERS[intent.code] || null;
+    var isMetric = !!metric;
+    var candidates = isMetric ? [metric.value] : (intent.candidates || [intent.filterValue || intent.code]);
     log('自动筛选开始，候选值：', candidates);
     var btn = findFiltersButton();
     if (!btn) { log('未找到 Filters 按钮'); return false; }
@@ -3292,12 +3441,9 @@
     }
     if (!hasFilterRow(panel)) { log('筛选行未出现'); return false; }
     log('筛选行存在');
-    // The skipped counter filters cancellation count; audit-skip fields are unrelated.
-    var fieldMatches = isSkipped
-      ? function (text) {
-          return /^(?:取消数量|(?:cancelled|canceled)(?:[\s_]+annotations)?(?:\s*[(（]\s*取消数量\s*[)）])?)$/i
-            .test(text.replace(/__Cici__\S+/g, '').trim());
-        }
+    // 计数类指标（已标注 / 跳过数据）筛的是 Number 字段，别用 State(状态)。
+    var fieldMatches = isMetric
+      ? function (text) { return metric.field.test(text.replace(/__Cici__\S+/g, '').trim()); }
       : function (text) { return /State|状态/i.test(text); };
     var fieldTrigger = findFieldTrigger(panel);
     if (fieldTrigger) {
@@ -3305,13 +3451,13 @@
       log('当前字段：', fieldTxt);
       if (!fieldMatches(fieldTxt)) {
         var selected = await selectOptionFromDropdown(fieldTrigger, fieldMatches);
-        if (isSkipped && !selected) return false;
+        if (isMetric && !selected) return false;
         await sleep(200);
         fieldTrigger = findFieldTrigger(panel);
         if (fieldTrigger) log('切换后字段：', (fieldTrigger.textContent || '').replace(/__Cici__\S+/g, '').trim());
       }
     } else log('未找到字段触发器');
-    if (isSkipped) {
+    if (isMetric) {
       if (!fieldTrigger || !fieldMatches(fieldTrigger.textContent || '')) return false;
       var operationColumn = panel.querySelector('.dm-filter-line__column.dm-operation, .dm-operation');
       var operationTrigger = operationColumn && operationColumn.querySelector('.dm-select__selected, .dm-dropdown__trigger');
@@ -3322,13 +3468,38 @@
       }
     }
     var valueInput = findValueInput(panel);
-    if (!valueInput) { log('未找到值输入框'); return false; }
-    for (var ci = 0; ci < candidates.length; ci++) {
-      var val = candidates[ci];
-      log('尝试填入：', val);
-      setNativeValue(valueInput, val);
-      await sleep(150);
+    var valueSelect = valueInput ? null : findValueSelect(panel);
+
+    if (valueSelect) {
+      /* 值控件是「已选 / 候选」多选下拉（例如 State(状态) 现在是中文标签） */
+      if (isMetric) {
+        log('计数类指标不该是多选下拉，放弃');
+        return false;
+      }
+      var picked = await pickTransferOption(valueSelect, candidates);
+      if (picked) {
+        /* 平台在选中后就会自动下发筛选请求；有 Apply 按钮就顺手点一下 */
+        await sleep(250);
+        var applyAfterPick = findApplyButton(panel);
+        if (applyAfterPick && applyAfterPick.offsetParent !== null) { applyAfterPick.click(); await sleep(200); }
+        log('多选下拉已选中，筛选已下发');
+        return true;
+      }
+      log('多选下拉里没有匹配的候选值：', candidates.join(' / '));
+      await closeValueSelect(valueSelect);
+      return false;
     }
+
+    if (!valueInput) { log('未找到值控件（既不是输入框也不是下拉）'); return false; }
+    /* 输入框优先用英文状态码（后端认码），中文只作兜底 */
+    var textValue = null;
+    for (var ti = 0; ti < candidates.length; ti++) {
+      if (/^[\x20-\x7e]+$/.test(candidates[ti])) { textValue = candidates[ti]; break; }
+    }
+    if (textValue == null) textValue = candidates[0];
+    log('填入值：', textValue);
+    setNativeValue(valueInput, textValue);
+    await sleep(220);
     var applyBtn = findApplyButton(panel);
     if (applyBtn) { applyBtn.click(); log('已点击应用'); }
     else { valueInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); log('已回车提交'); }
@@ -3351,10 +3522,14 @@
       if (CONFIG.autoApplyFilter) {
         for (var i = 0; i < 30; i++) { if (findFiltersButton()) break; await sleep(200); }
         var ok = await autoFillFilter(intent);
-        if (!ok && intent.code === 'SKIPPED') {
+        if (!ok) {
+          var metricSpec = METRIC_FILTERS[intent.code];
+          var manual = metricSpec
+            ? (intent.code === 'ANNOTATED' ? '标注数量 > 0' : '取消数量 > 0')
+            : '状态 = ' + (intent.candidates || [intent.code])[0];
           var suite = window.__INSTA360_SUITE__;
           if (suite && typeof suite.toast === 'function') {
-            suite.toast('自动筛选未完成，请在筛选器中选择“取消数量 > 0”', 'error');
+            suite.toast('自动筛选未完成，请在筛选器里手动选择“' + manual + '”', 'error');
           }
         }
         log('自动筛选结果：', ok);
@@ -3363,7 +3538,10 @@
   }
   function injectFilterHint(intent) {
     if (document.querySelector('.ovw-filter-hint')) return;
-    var cands = intent.code === 'SKIPPED' ? '取消数量 > 0' : (intent.candidates || []).join(' / ');
+    var metricHint = METRIC_FILTERS[intent.code]
+      ? (intent.code === 'ANNOTATED' ? '标注数量 > 0' : '取消数量 > 0')
+      : null;
+    var cands = metricHint || (intent.candidates || []).slice(0, 1).join('');
     var hint = document.createElement('div');
     hint.className = 'ovw-filter-hint';
     hint.innerHTML =
@@ -5061,5 +5239,204 @@
     unhide: restoreCard,
     clear: restoreAll,
     refresh: scan,
+  };
+})();
+
+/* MODULE: native-override */
+/*
+  平台（label.insta360.com）现在自己就把本工具箱的大部分功能做进去了：
+    1) 项目卡 div.ls-project-overview-stats —— 标注/审核/返修三条进度条 + 总数/已标注/
+       已审核/待返修/返工 + 「选中此项目」，与脚本 .ovw-summary 字段完全同构；
+    2) 项目卡右上角 button.ls-project-card__quick-action[aria-label="成员分配"/"隐藏项目"]；
+    3) 项目卡「关闭本项目统计」开关 .ls-project-card__stats-switch；
+    4) 页头 .ls-projects-page__title-container 里「统计字段」「待返修/返工」「隐藏项目」
+       「项目权限」四个按钮（裸 antd 按钮，没有稳定 class，只能按文字认）。
+
+  这些和脚本自己的入口放在同一屏就是两套，容易点错、也白占卡片高度。本模块统一处置：
+  凡是「脚本有、平台也有」的，隐藏平台那一份，只留脚本的；平台独有的（创建项目、搜索、
+  分页、历史公告、卡片标题/创建人/百分比、三点菜单）一律不动。
+  想恢复平台原生入口，把「统计字段」面板里的「覆盖平台同名入口」关掉即可。
+*/
+(function () {
+  'use strict';
+
+  var suite = window.__INSTA360_SUITE__;
+  if (!suite) return;
+
+  var FEATURE = 'native-override';
+  var STYLE_ID = 'ovw-native-override-style';
+  var MARK_ATTR = 'data-ovw-native-hidden';
+  var SCAN_INTERVAL_MS = 800;
+
+  /* 页头里与脚本重复的按钮文字（比较前会去掉所有空白） */
+  var HEADER_DUPLICATE_TEXT = ['统计字段', '待返修/返工', '待返修', '返工', '隐藏项目', '项目权限'];
+  /* 卡片快捷操作里与脚本重复的文字 */
+  var CARD_ACTION_DUPLICATE_TEXT = ['成员分配', '隐藏项目'];
+
+  var CSS = [
+    /* ① 平台原生概览统计块 —— 与脚本 .ovw-summary 完全同构 */
+    '.ls-project-card .ls-project-overview-stats{display:none!important}',
+    /* ② 平台卡片右上角「成员分配」「隐藏项目」—— 脚本在卡片上有自己的入口 */
+    '.ls-project-card .ls-project-card__quick-action[aria-label*="成员分配"]{display:none!important}',
+    '.ls-project-card .ls-project-card__quick-action[aria-label*="隐藏项目"]{display:none!important}',
+    '.ls-project-card .ls-project-card__quick-action[' + MARK_ATTR + ']{display:none!important}',
+    /* ③ 平台卡片的「关闭本项目统计」开关 —— 脚本用 summary 的关闭按钮管同一件事 */
+    '.ls-project-card .ls-project-card__stats-switch{display:none!important}',
+    /* ④ 页头重复按钮（由脚本打标） */
+    '[' + MARK_ATTR + ']{display:none!important}'
+  ].join('');
+
+  var styleEl = null;
+  var marked = [];
+  var timer = null;
+  var active = false;
+
+  function enabled() {
+    try { return suite.featureEnabled(FEATURE); } catch (e) { return true; }
+  }
+
+  function ensureStyle() {
+    if (styleEl && styleEl.parentNode) return;
+    styleEl = document.getElementById(STYLE_ID);
+    if (styleEl) return;
+    styleEl = document.createElement('style');
+    styleEl.id = STYLE_ID;
+    styleEl.textContent = CSS;
+    (document.head || document.documentElement).appendChild(styleEl);
+  }
+  function removeStyle() {
+    var el = document.getElementById(STYLE_ID);
+    if (el && el.parentNode) el.parentNode.removeChild(el);
+    styleEl = null;
+  }
+
+  /* 脚本自己的 UI（ovw- 前缀）绝不参与原生覆盖，避免把自己隐藏掉 */
+  function isOwnUi(el) {
+    for (var node = el; node && node.nodeType === 1; node = node.parentElement) {
+      var cls = node.className;
+      if (typeof cls === 'string' && /(^|\s)ovw-/.test(cls)) return true;
+      if (node.classList && (node.classList.contains('ovw-toolbar') || node.classList.contains('ovw-suite-card-actions'))) return true;
+    }
+    return false;
+  }
+
+  function normText(value) {
+    return String(value || '').replace(/\s+/g, '');
+  }
+
+  function matchesAny(text, list) {
+    if (!text) return false;
+    for (var i = 0; i < list.length; i++) {
+      if (text === list[i]) return true;
+      if (text.indexOf(list[i]) === 0 && text.length <= list[i].length + 4) return true;
+    }
+    return false;
+  }
+
+  function markOne(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (isOwnUi(el)) return false;
+    if (el.getAttribute(MARK_ATTR) === '1') return true;
+    el.setAttribute(MARK_ATTR, '1');
+    marked.push(el);
+    return true;
+  }
+
+  function unmarkAll() {
+    for (var i = 0; i < marked.length; i++) {
+      var el = marked[i];
+      if (el && el.getAttribute && el.getAttribute(MARK_ATTR) === '1') el.removeAttribute(MARK_ATTR);
+    }
+    marked = [];
+    var leftovers = document.querySelectorAll('[' + MARK_ATTR + ']');
+    for (var j = 0; j < leftovers.length; j++) leftovers[j].removeAttribute(MARK_ATTR);
+  }
+
+  function scanHeader() {
+    var hosts = document.querySelectorAll('.ls-projects-page__title-container');
+    if (!hosts.length) hosts = document.querySelectorAll('.ls-projects-page');
+    for (var h = 0; h < hosts.length; h++) {
+      var host = hosts[h];
+      if (!host || isOwnUi(host)) continue;
+      var buttons = host.querySelectorAll('button');
+      for (var i = 0; i < buttons.length; i++) {
+        var btn = buttons[i];
+        if (isOwnUi(btn)) continue;
+        var label = normText(btn.textContent);
+        var aria = normText(btn.getAttribute('aria-label'));
+        var title = normText(btn.getAttribute('title'));
+        if (matchesAny(label, HEADER_DUPLICATE_TEXT) ||
+            matchesAny(aria, HEADER_DUPLICATE_TEXT) ||
+            matchesAny(title, HEADER_DUPLICATE_TEXT)) {
+          markOne(btn);
+        }
+      }
+    }
+  }
+
+  function scanCardActions() {
+    var actions = document.querySelectorAll('.ls-project-card__quick-action');
+    for (var i = 0; i < actions.length; i++) {
+      var el = actions[i];
+      if (isOwnUi(el)) continue;
+      var text = normText(el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent);
+      if (matchesAny(text, CARD_ACTION_DUPLICATE_TEXT)) markOne(el);
+    }
+  }
+
+  function apply() {
+    if (!enabled()) {
+      removeStyle();
+      unmarkAll();
+      return;
+    }
+    ensureStyle();
+    try { scanHeader(); } catch (e) {}
+    try { scanCardActions(); } catch (e) {}
+  }
+
+  function startTimer() {
+    if (timer) return;
+    timer = setInterval(function () {
+      if (!active || document.hidden) return;
+      try { apply(); } catch (e) {}
+    }, SCAN_INTERVAL_MS);
+  }
+  function stopTimer() {
+    if (timer) { clearInterval(timer); timer = null; }
+  }
+
+  function mount() {
+    active = true;
+    apply();
+    startTimer();
+  }
+  function scan() {
+    apply();
+  }
+  function unmount() {
+    active = false;
+    stopTimer();
+    removeStyle();
+    unmarkAll();
+  }
+
+  window.addEventListener('insta360-suite:feature-change', function (event) {
+    var detail = event && event.detail;
+    if (!detail || detail.name !== FEATURE) return;
+    if (active) apply();
+  });
+
+  suite.register(FEATURE, {
+    match: function () { return suite.listPage(); },
+    mount: mount,
+    scan: scan,
+    unmount: unmount,
+  });
+
+  window.__NATIVE_OVERRIDE__ = {
+    apply: function () { apply(); return '已重扫'; },
+    hidden: function () { return document.querySelectorAll('[' + MARK_ATTR + ']').length; },
+    restore: function () { unmarkAll(); removeStyle(); return '已恢复平台原生入口'; },
   };
 })();
